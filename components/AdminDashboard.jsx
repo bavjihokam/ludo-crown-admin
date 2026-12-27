@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { WebAdminMqttBridge } from "../lib/mqtt-admin-client";
 import LiveBoardDirector from "./LiveBoardDirector";
+import RmgAdminPanel from "./RmgAdminPanel";
 
 const DEFAULT_CONFIG = {
   adminPin: "2580",
@@ -45,11 +46,27 @@ const DEFAULT_CONFIG = {
     { code: "KING5000", rewardCoins: 5000, rewardDiamonds: 25, active: true, redeemedByMe: false },
     { code: "ROYALVIP", rewardCoins: 2500, rewardDiamonds: 50, active: true, redeemedByMe: false },
     { code: "LUDO2026", rewardCoins: 10000, rewardDiamonds: 100, active: true, redeemedByMe: false }
-  ]
+  ],
+  rmgEnabled: true,
+  rmgAllowTestTopup: true,
+  adminUpiId: "ludocrown@upi",
+  adminUpiName: "Ludo Crown Official",
+  minDepositInr: 50,
+  maxDepositInr: 50000,
+  minWithdrawInr: 100,
+  maxWithdrawInr: 25000,
+  platformRakePercent: 10,
+  bonusUsablePercent: 10,
+  referralBonusInr: 25,
+  kycRequiredForWithdraw: false,
+  cashHouseEdgePercent: 0,
+  allowOnlineBotFill: false,
+  botFillWaitSeconds: 25
 };
 
 const TABS = [
   { id: "overview", icon: "📊", label: "Overview" },
+  { id: "rmg", icon: "💵", label: "Real Money (RMG)" },
   { id: "livegame", icon: "🎮", label: "Live Game Control" },
   { id: "liveops", icon: "📢", label: "Live Ops & Flags" },
   { id: "economy", icon: "💰", label: "Economy & Grants" },
@@ -178,7 +195,7 @@ export default function AdminDashboard() {
       <main className="min-h-screen flex items-center justify-center p-4">
         <div className="w-full max-w-md rounded-2xl bg-royal-800/95 border-2 border-royal-gold p-6 shadow-2xl text-center">
           <div className="inline-block px-5 py-1.5 rounded-lg bg-gradient-to-b from-red-600 to-red-900 border border-royal-gold text-royal-gold font-black text-sm mb-4">
-            🛡️ LUDO CROWN v4.0 — WEB SUPER ADMIN
+            🛡️ LUDO CROWN v5.0 RMG — WEB SUPER ADMIN
           </div>
           <p className="text-blue-200 text-xs mb-4">
             Real-Time Cloud Synced with Android App ({cloudMsg})
@@ -259,6 +276,17 @@ export default function AdminDashboard() {
 
       {/* Main Content */}
       <main className="flex-1 max-w-5xl w-full mx-auto p-4 space-y-4">
+        {activeTab === "rmg" && (
+          <RmgAdminPanel
+            config={config}
+            dbPlayers={dbPlayers}
+            onPushConfig={(action, details, updater) => pushUpdate(action, details, updater)}
+            onNotify={notify}
+            onPublishCashSync={(pid, msg) => bridgeRef.current?.publishCashWalletPush(pid, msg)}
+            onRefreshParent={refreshFromMongo}
+          />
+        )}
+
         {activeTab === "livegame" && (
           <LiveBoardDirector
             liveMatch={liveMatch}
@@ -297,6 +325,11 @@ export default function AdminDashboard() {
                 label="🔥 50% OFF Store Flash Sale Banner"
                 checked={config.flashSale50Active}
                 onChange={(v) => pushUpdate("FLASH_SALE", `Set ${v}`, { flashSale50Active: v })}
+              />
+              <ToggleRow
+                label="🤖 Allow Optional Bot Fill in Online/Cash (OFF = 100% Real Players Only!)"
+                checked={Boolean(config.allowOnlineBotFill)}
+                onChange={(v) => pushUpdate("ALLOW_BOT_FILL", `allowOnlineBotFill=${v}`, { allowOnlineBotFill: v })}
               />
             </SectionCard>
 
@@ -526,7 +559,14 @@ export default function AdminDashboard() {
                     <div key={pl.playerId} className="flex flex-wrap items-center justify-between gap-2 bg-royal-900 rounded-xl px-3 py-2 border border-blue-800">
                       <div>
                         <p className="font-black text-sm text-royal-gold">{pl.name} <span className="text-[10px] text-blue-300">({pl.playerId})</span></p>
-                        <p className="text-xs text-blue-200">Lv.{pl.level} • Wins: {pl.gamesWon}/{pl.gamesPlayed} • 🪙 {Number(pl.coins || 0).toLocaleString()} • 💎 {pl.diamonds}</p>
+                        <p className="text-xs text-blue-200">
+                          Lv.{pl.level} • Wins: {pl.gamesWon}/{pl.gamesPlayed} • 🪙 {Number(pl.coins || 0).toLocaleString()} • 💎 {pl.diamonds}
+                          {" • "}
+                          <span className="text-emerald-400 font-black">
+                            💵 ₹{Math.round((pl.cashDeposit || 0) + (pl.cashWinnings || 0) + (pl.cashBonus || 0))} (Dep ₹{pl.cashDeposit || 0} | Win ₹{pl.cashWinnings || 0} | Bon ₹{pl.cashBonus || 0})
+                          </span>
+                          {" • KYC: "}{pl.kycStatus || "UNVERIFIED"}
+                        </p>
                       </div>
                       <div className="flex gap-1.5">
                         <button

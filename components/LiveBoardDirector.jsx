@@ -115,6 +115,14 @@ export default function LiveBoardDirector({ liveMatch, onSendCmd }) {
           </div>
           <span className="text-xs font-bold text-green-400">Dice: {liveMatch.diceValue}</span>
         </div>
+        {liveMatch.isCashMatch && (
+          <div className="rounded-xl bg-gradient-to-r from-emerald-900 to-emerald-700 border border-emerald-300 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-black text-white">💵 REAL MONEY CASH TABLE</span>
+            <span className="font-black text-yellow-300">
+              Entry ₹{liveMatch.cashEntryInr} • Pool ₹{liveMatch.cashPrizePoolInr} • House Rake ₹{liveMatch.cashRakeInr}
+            </span>
+          </div>
+        )}
         <p className="text-xs text-blue-200 bg-royal-900 rounded-lg px-3 py-1.5 font-bold">
           {liveMatch.bannerText} (Click any board cell to teleport selected Goti!)
         </p>

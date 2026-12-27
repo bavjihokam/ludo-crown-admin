@@ -4,6 +4,12 @@ export async function OPTIONS() {
   return new Response(null, { status: 204, headers: CORS_HEADERS });
 }
 
+function makeRefCode(playerId) {
+  let h = 0;
+  for (let i = 0; i < playerId.length; i++) h = (h * 31 + playerId.charCodeAt(i)) >>> 0;
+  return "CROWN" + (h % 9000 + 1000);
+}
+
 export async function POST(req) {
   try {
     const p = await req.json();
@@ -32,6 +38,15 @@ export async function POST(req) {
       kingPassActive: Boolean(p.kingPassActive || existing?.kingPassActive),
       banned: Boolean(existing?.banned),
       muted: Boolean(existing?.muted),
+      // Authoritative Server INR 3-Bucket Wallet (Server is source of truth once created!)
+      cashDeposit: existing ? Number(existing.cashDeposit ?? 0) : Number(p.cashDeposit ?? 0),
+      cashWinnings: existing ? Number(existing.cashWinnings ?? 0) : Number(p.cashWinnings ?? 0),
+      cashBonus: existing ? Number(existing.cashBonus ?? 50) : Number(p.cashBonus ?? 50),
+      kycStatus: existing?.kycStatus || p.kycStatus || "UNVERIFIED",
+      referralCode: existing?.referralCode || p.referralCode || makeRefCode(playerId),
+      referredBy: existing?.referredBy || "",
+      referralCount: Number(existing?.referralCount || 0),
+      referralEarningsInr: Number(existing?.referralEarningsInr || 0),
       updatedAt: now
     };
 
