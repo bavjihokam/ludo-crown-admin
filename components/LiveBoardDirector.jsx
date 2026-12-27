@@ -52,7 +52,9 @@ function tokenXY(armIndex, tokenId, prog, finishProgress) {
   return [c[0] + 0.5, c[1] + 0.5];
 }
 
-export default function LiveBoardDirector({ liveMatch, onSendCmd }) {
+export default function LiveBoardDirector({ liveMatch, onSendCmd, onRefreshLive }) {
+  const [diceSeatIdx, setDiceSeatIdx] = useState(0);
+  const [repeatLock, setRepeatLock] = useState(false);
   const [seatIdx, setSeatIdx] = useState(0);
   const [tokenId, setTokenId] = useState(0);
   const [stepInput, setStepInput] = useState(0);
@@ -63,13 +65,29 @@ export default function LiveBoardDirector({ liveMatch, onSendCmd }) {
         <div className="text-4xl">📺🎲</div>
         <h2 className="text-lg font-black text-royal-gold">WAITING FOR ACTIVE MATCH ON ANDROID...</h2>
         <p className="text-xs text-blue-200 max-w-md mx-auto">
-          Start ANY match in Ludo Crown v4.1 (Online, Computer, Pass N Play, Friends, Team Up, or Tournament) — the live 15×15 board, real-time dice controller, and goti teleporter will appear here automatically!
+          Start ANY match in Ludo Crown v5.2 (Online, Cash Ludo, Computer, Pass N Play, Friends, Team Up, or Tournament) — the live 15×15 board loads instantly!
         </p>
+        <button
+          onClick={() => {
+            onSendCmd("REQ_STATE", "NOW");
+            onRefreshLive?.();
+          }}
+          className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 border border-royal-gold text-xs font-black"
+        >
+          ⚡ Instant Sync Board Now
+        </button>
       </div>
     );
   }
 
   const players = liveMatch.players || [];
+  const safeDiceSeat = Math.min(diceSeatIdx, Math.max(0, players.length - 1));
+  const diceTargetPlayer = players[safeDiceSeat] || players[0];
+  const queuedMap = liveMatch.queuedDiceBySeat || {};
+  const repeatSeats = liveMatch.repeatLockSeats || [];
+  const selectedDiceQueued = Number(queuedMap[String(safeDiceSeat)] || 0);
+  const selectedDiceRepeat = repeatSeats.includes(safeDiceSeat);
+
   const safeSeat = Math.min(seatIdx, Math.max(0, players.length - 1));
   const selectedPlayer = players[safeSeat] || players[0];
   const fin = liveMatch.finishProgress || 56;
@@ -78,7 +96,6 @@ export default function LiveBoardDirector({ liveMatch, onSendCmd }) {
   function teleportToCell(col, row) {
     if (!selectedPlayer) return;
     const arm = selectedPlayer.armIndex;
-    // Check if clicked on home stretch of selected player
     const hs = HOME_STRETCH[arm] || [];
     const hsIdx = hs.findIndex(([x, y]) => x === col && y === row);
     if (hsIdx >= 0) {
@@ -87,13 +104,11 @@ export default function LiveBoardDirector({ liveMatch, onSendCmd }) {
       onSendCmd("TELEPORT", `${safeSeat},${tokenId},${p}`);
       return;
     }
-    // Check center home
     if (col >= 6 && col <= 8 && row >= 6 && row <= 8) {
       setStepInput(fin);
       onSendCmd("TELEPORT", `${safeSeat},${tokenId},${fin}`);
       return;
     }
-    // Check outer track
     const gIdx = OUTER_COORDS.findIndex(([x, y]) => x === col && y === row);
     if (gIdx >= 0) {
       const rel = (gIdx - arm * 13 + 52) % 52;
@@ -113,7 +128,9 @@ export default function LiveBoardDirector({ liveMatch, onSendCmd }) {
             <span className="px-2 py-0.5 rounded bg-red-600 text-[10px] font-black mr-2">● LIVE MIRROR</span>
             <span className="text-xs font-black text-royal-gold">{liveMatch.matchType} • {liveMatch.variant}</span>
           </div>
-          <span className="text-xs font-bold text-green-400">Dice: {liveMatch.diceValue}</span>
+          <span className="text-xs font-bold text-green-400">
+            Turn: {players[liveMatch.currentTurnSeat]?.colorName || "—"} • Last Dice: {liveMatch.diceValue}
+          </span>
         </div>
         {liveMatch.isCashMatch && (
           <div className="rounded-xl bg-gradient-to-r from-emerald-900 to-emerald-700 border border-emerald-300 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -128,7 +145,6 @@ export default function LiveBoardDirector({ liveMatch, onSendCmd }) {
         </p>
 
         <svg viewBox="0 0 15 15" className="w-full max-w-[440px] mx-auto rounded-lg border-2 border-royal-gold bg-white select-none">
-          {/* 15x15 Clickable Grid */}
           {Array.from({ length: 15 }).map((_, r) =>
             Array.from({ length: 15 }).map((__, c) => (
               <rect
@@ -145,7 +161,6 @@ export default function LiveBoardDirector({ liveMatch, onSendCmd }) {
               />
             ))
           )}
-          {/* Colored Starts & Home Stretches */}
           {[
             [0, "#2896F3"],
             [1, "#DF2929"],
@@ -162,7 +177,6 @@ export default function LiveBoardDirector({ liveMatch, onSendCmd }) {
               </g>
             );
           })}
-          {/* 4 Corner Yards */}
           <rect x={0} y={0} width={6} height={6} fill="#DF2929" stroke="#111" strokeWidth="0.06" />
           <rect x={0.9} y={0.9} width={4.2} height={4.2} fill="#FFF" stroke="#111" strokeWidth="0.05" />
           <rect x={9} y={0} width={6} height={6} fill="#2FA347" stroke="#111" strokeWidth="0.06" />
@@ -172,19 +186,16 @@ export default function LiveBoardDirector({ liveMatch, onSendCmd }) {
           <rect x={9} y={9} width={6} height={6} fill="#F5CA23" stroke="#111" strokeWidth="0.06" />
           <rect x={9.9} y={9.9} width={4.2} height={4.2} fill="#FFF" stroke="#111" strokeWidth="0.05" />
 
-          {/* Center Triangles */}
           <polygon points="6,6 9,6 7.5,7.5" fill="#2FA347" stroke="#111" strokeWidth="0.05" onClick={() => teleportToCell(7, 7)} className="cursor-pointer" />
           <polygon points="6,6 6,9 7.5,7.5" fill="#DF2929" stroke="#111" strokeWidth="0.05" onClick={() => teleportToCell(7, 7)} className="cursor-pointer" />
           <polygon points="6,9 9,9 7.5,7.5" fill="#2896F3" stroke="#111" strokeWidth="0.05" onClick={() => teleportToCell(7, 7)} className="cursor-pointer" />
           <polygon points="9,6 9,9 7.5,7.5" fill="#F5CA23" stroke="#111" strokeWidth="0.05" onClick={() => teleportToCell(7, 7)} className="cursor-pointer" />
 
-          {/* Safe Stars */}
           {[8, 21, 34, 47].map((idx) => {
             const [sx, sy] = OUTER_COORDS[idx];
             return <text key={idx} x={sx + 0.5} y={sy + 0.72} fontSize="0.7" textAnchor="middle" fill="#334155" pointerEvents="none">☆</text>;
           })}
 
-          {/* Live Tokens */}
           {players.map((p) =>
             (p.tokenProgress || []).map((prog, tIdx) => {
               const [cx, cy] = tokenXY(p.armIndex, tIdx, prog, fin);
@@ -205,11 +216,11 @@ export default function LiveBoardDirector({ liveMatch, onSendCmd }) {
         </svg>
       </div>
 
-      {/* RIGHT: Real-Time Dice Override & Goti Position Controller */}
+      {/* RIGHT: Per-Player-Color Dice Result Setter (NO Auto-Roll!) & Goti Teleporter */}
       <div className="space-y-4">
         <div className="rounded-2xl bg-royal-800/95 border-2 border-royal-gold/70 p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-black text-royal-gold">🎲 LIVE DICE RESULT CONTROLLER</h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-black text-royal-gold">🎲 SET PLAYER DICE RESULT (NO AUTO-ROLL)</h3>
             <button
               onClick={() => onSendCmd("PAUSE", liveMatch.paused ? "false" : "true")}
               className={`px-3 py-1 rounded-lg text-xs font-black ${liveMatch.paused ? "bg-green-600" : "bg-amber-600"}`}
@@ -217,42 +228,104 @@ export default function LiveBoardDirector({ liveMatch, onSendCmd }) {
               {liveMatch.paused ? "▶ RESUME" : "⏸ PAUSE"}
             </button>
           </div>
-          <p className="text-xs text-blue-200">Change Current Rolled Dice Immediately:</p>
-          <div className="grid grid-cols-6 gap-2">
-            {[1, 2, 3, 4, 5, 6].map((d) => (
-              <button
-                key={d}
-                onClick={() => onSendCmd("SET_DICE", `${d}`)}
-                className={`py-2.5 rounded-xl font-black text-base border ${
-                  liveMatch.diceValue === d ? "bg-royal-gold text-slate-950 border-white" : "bg-blue-700 hover:bg-blue-600 border-blue-400"
-                }`}
-              >
-                {d}
-              </button>
-            ))}
-          </div>
-          <p className="text-xs text-blue-200 pt-1">
-            Lock Next Dice Roll (Queued: <span className="text-royal-gold font-black">{liveMatch.queuedNextDice || "FAIR RNG"}</span>):
+          <p className="text-[11px] text-emerald-300 font-bold">
+            1) Select Player Color below → 2) Pick Dice Result (1–6). Player rolls the dice themselves — NO automatic roll happens!
           </p>
+
+          {/* Step 1: Select Player Color in Current Match */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {players.map((p) => {
+              const sel = p.seatIndex === safeDiceSeat;
+              const armed = Number(queuedMap[String(p.seatIndex)] || 0);
+              const isRep = repeatSeats.includes(p.seatIndex);
+              const isTurn = liveMatch.currentTurnSeat === p.seatIndex;
+              return (
+                <button
+                  key={p.seatIndex}
+                  onClick={() => {
+                    setDiceSeatIdx(p.seatIndex);
+                    setRepeatLock(isRep);
+                  }}
+                  style={{
+                    backgroundColor: sel ? (COLOR_HEX[p.colorName] || "#2563EB") : "#0F172A",
+                    borderColor: sel ? "#FFFFFF" : (COLOR_HEX[p.colorName] || "#334155")
+                  }}
+                  className="py-2 px-2 rounded-xl text-xs font-black border-2 flex flex-col items-center gap-0.5 transition"
+                >
+                  <span className="truncate max-w-full text-white">
+                    {isTurn ? "▶ " : ""}{p.colorName}
+                  </span>
+                  <span className="text-[10px] text-blue-100 truncate max-w-full">{p.name}</span>
+                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-black ${armed > 0 ? "bg-yellow-400 text-slate-950" : "bg-slate-800 text-slate-300"}`}>
+                    {armed > 0 ? `🔒 ${armed}${isRep ? " 🔁" : ""}` : "Fair RNG"}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Step 2: Pick Next Dice Value for Selected Player Color */}
+          <div className="flex items-center justify-between pt-1">
+            <span className="text-xs font-bold text-blue-200">
+              Next Roll for <span className="text-royal-gold font-black">{diceTargetPlayer?.colorName} ({diceTargetPlayer?.name})</span>:
+            </span>
+            <label className="flex items-center gap-1.5 text-[11px] font-black text-yellow-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={repeatLock}
+                onChange={(e) => {
+                  const nextRep = e.target.checked;
+                  setRepeatLock(nextRep);
+                  if (selectedDiceQueued > 0) {
+                    onSendCmd("SET_PLAYER_DICE", `${safeDiceSeat},${selectedDiceQueued},${nextRep ? 1 : 0}`);
+                  }
+                }}
+                className="w-4 h-4 accent-yellow-400"
+              />
+              🔁 Keep Locked
+            </label>
+          </div>
+
           <div className="grid grid-cols-7 gap-1.5">
-            {[0, 1, 2, 3, 4, 5, 6].map((d) => (
-              <button
-                key={d}
-                onClick={() => onSendCmd("QUEUE_DICE", `${d}`)}
-                className={`py-1.5 rounded-lg font-black text-xs ${
-                  liveMatch.queuedNextDice === d ? "bg-red-600 border border-white" : "bg-royal-700"
-                }`}
-              >
-                {d === 0 ? "RNG" : d}
-              </button>
-            ))}
+            {[0, 1, 2, 3, 4, 5, 6].map((d) => {
+              const active = selectedDiceQueued === d;
+              return (
+                <button
+                  key={d}
+                  onClick={() => onSendCmd("SET_PLAYER_DICE", `${safeDiceSeat},${d},${repeatLock ? 1 : 0}`)}
+                  className={`py-2.5 rounded-xl font-black text-sm border transition ${
+                    active
+                      ? d === 0
+                        ? "bg-slate-600 text-white border-white"
+                        : "bg-royal-gold text-slate-950 border-white scale-105"
+                      : "bg-blue-700 hover:bg-blue-600 text-white border-blue-400"
+                  }`}
+                >
+                  {d === 0 ? "RNG" : d}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex justify-between items-center pt-1">
+            <span className="text-[11px] text-blue-200">
+              Status: {selectedDiceQueued > 0
+                ? `✅ When ${diceTargetPlayer?.colorName} rolls, dice will show ${selectedDiceQueued} (${selectedDiceRepeat ? "Every Roll" : "Next 1 Roll"})`
+                : `🎲 Fair random RNG for ${diceTargetPlayer?.colorName}`}
+            </span>
+            <button
+              onClick={() => onSendCmd("CLEAR_ALL_DICE", "0")}
+              className="px-2.5 py-1 rounded-lg bg-red-800 hover:bg-red-700 text-[10px] font-black"
+            >
+              Reset All RNG
+            </button>
           </div>
         </div>
 
+        {/* GOTI (TOKEN) POSITION TELEPORTER */}
         <div className="rounded-2xl bg-royal-800/95 border-2 border-royal-gold/70 p-4 space-y-3">
           <h3 className="text-sm font-black text-royal-gold">📍 GOTI (TOKEN) POSITION TELEPORTER</h3>
 
-          {/* Select Player */}
           <div className="grid grid-cols-4 gap-2">
             {players.map((p) => (
               <button
@@ -268,7 +341,6 @@ export default function LiveBoardDirector({ liveMatch, onSendCmd }) {
             ))}
           </div>
 
-          {/* Select Token 1..4 */}
           <div className="grid grid-cols-4 gap-2">
             {[0, 1, 2, 3].map((tid) => {
               const pr = selectedPlayer?.tokenProgress?.[tid] ?? -1;
@@ -287,7 +359,6 @@ export default function LiveBoardDirector({ liveMatch, onSendCmd }) {
             })}
           </div>
 
-          {/* 1-Tap Teleport Presets */}
           <div className="grid grid-cols-5 gap-1.5">
             {[
               ["🏠 Yard", -1],
@@ -306,7 +377,6 @@ export default function LiveBoardDirector({ liveMatch, onSendCmd }) {
             ))}
           </div>
 
-          {/* Exact Step Slider */}
           <div>
             <div className="flex justify-between text-xs font-bold mb-1">
               <span>Exact Step ({currentProg === -1 ? "Yard" : `Step ${currentProg}`})</span>
@@ -326,7 +396,6 @@ export default function LiveBoardDirector({ liveMatch, onSendCmd }) {
             />
           </div>
 
-          {/* Switch Turn & Declare Instant Winner */}
           <div className="grid grid-cols-2 gap-2 pt-1">
             <button
               onClick={() => onSendCmd("FORCE_TURN", `${safeSeat}`)}

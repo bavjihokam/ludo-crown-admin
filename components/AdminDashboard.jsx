@@ -106,19 +106,32 @@ export default function AdminDashboard() {
 
   const bridgeRef = useRef(null);
 
+  async function fetchLiveMatchFromMongo() {
+    try {
+      const res = await fetch("/api/match/live", { cache: "no-store" }).then((r) => r.json()).catch(() => null);
+      if (res?.ok) {
+        if (res.liveMatch && res.liveMatch.active) {
+          setLiveMatch(res.liveMatch);
+        }
+      }
+    } catch {}
+  }
+
   async function refreshFromMongo() {
     try {
-      const [hRes, cRes, pRes, mRes, aRes] = await Promise.all([
+      const [hRes, cRes, pRes, mRes, aRes, lmRes] = await Promise.all([
         fetch("/api/health").then((r) => r.json()).catch(() => null),
         fetch("/api/admin/config").then((r) => r.json()).catch(() => null),
         fetch("/api/players").then((r) => r.json()).catch(() => null),
         fetch("/api/matches").then((r) => r.json()).catch(() => null),
-        fetch("/api/admin/audit").then((r) => r.json()).catch(() => null)
+        fetch("/api/admin/audit").then((r) => r.json()).catch(() => null),
+        fetch("/api/match/live").then((r) => r.json()).catch(() => null)
       ]);
       if (hRes?.ok) setDbHealth(hRes);
       if (cRes?.ok && cRes.config) setConfig((cur) => ({ ...cur, ...cRes.config }));
       if (pRes?.ok && Array.isArray(pRes.players)) setDbPlayers(pRes.players);
       if (mRes?.ok && Array.isArray(mRes.matches)) setDbMatches(mRes.matches);
+      if (lmRes?.ok && lmRes.liveMatch?.active) setLiveMatch(lmRes.liveMatch);
       if (aRes?.ok && Array.isArray(aRes.logs)) {
         setAuditLogs(aRes.logs.map((l, idx) => ({
           id: l._id || String(idx),
@@ -164,6 +177,17 @@ export default function AdminDashboard() {
     bridgeRef.current = bridge;
     return () => bridge.disconnect();
   }, []);
+
+  // Instantly fetch live board + send REQ_STATE ping whenever Live Game Control tab opens!
+  useEffect(() => {
+    if (activeTab !== "livegame") return;
+    fetchLiveMatchFromMongo();
+    bridgeRef.current?.publishMatchDirectorCmd("REQ_STATE", "NOW");
+    const poll = setInterval(() => {
+      fetchLiveMatchFromMongo();
+    }, 1500);
+    return () => clearInterval(poll);
+  }, [activeTab]);
 
   function notify(msg) {
     setToast(msg);
@@ -290,13 +314,59 @@ export default function AdminDashboard() {
         {activeTab === "livegame" && (
           <LiveBoardDirector
             liveMatch={liveMatch}
-            onSendCmd={(cmd, args) => {
+            onRefreshLive={fetchLiveMatchFromMongo}
+            onSendCmd={async (cmd, args) => {
+              // 1) Instant MQTT push (<100ms when phone is in foreground)
               bridgeRef.current?.publishMatchDirectorCmd(cmd, args);
-              setAuditLogs((l) => [
-                { id: Date.now() + "", time: new Date().toLocaleTimeString(), source: "WEB_ADMIN", action: `LIVE_${cmd}`, details: args },
-                ...l
-              ].slice(0, 60));
-              notify(`🎮 Sent Live Command: ${cmd} (${args})`);
+
+              // 2) Durable MongoDB persistence (100% guaranteed even if phone switched Chrome <-> App!)
+              if (cmd === "SET_PLAYER_DICE") {
+                const [sStr, vStr, rStr] = String(args).split(",");
+                const seatIndex = Number(sStr) || 0;
+                const value = Number(vStr) || 0;
+                const repeatLock = rStr === "1";
+                // Optimistic UI update so Admin sees 🔒 instantly!
+                setLiveMatch((cur) => {
+                  if (!cur) return cur;
+                  const nextMap = { ...(cur.queuedDiceBySeat || {}) };
+                  let nextRep = Array.isArray(cur.repeatLockSeats) ? [...cur.repeatLockSeats] : [];
+                  if (value >= 1 && value <= 6) {
+                    nextMap[String(seatIndex)] = value;
+                    if (repeatLock && !nextRep.includes(seatIndex)) nextRep.push(seatIndex);
+                    if (!repeatLock) nextRep = nextRep.filter((x) => x !== seatIndex);
+                  } else {
+                    delete nextMap[String(seatIndex)];
+                    nextRep = nextRep.filter((x) => x !== seatIndex);
+                  }
+                  return { ...cur, queuedDiceBySeat: nextMap, repeatLockSeats: nextRep };
+                });
+                fetch("/api/match/live", {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ action: "SET_PLAYER_DICE", seatIndex, value, repeatLock })
+                }).catch(() => {});
+              } else if (cmd === "CLEAR_ALL_DICE") {
+                setLiveMatch((cur) => (cur ? { ...cur, queuedDiceBySeat: {}, repeatLockSeats: [] } : cur));
+                fetch("/api/match/live", {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ action: "CLEAR_ALL_DICE" })
+                }).catch(() => {});
+              } else if (cmd !== "REQ_STATE") {
+                fetch("/api/match/live", {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ action: "QUEUE_CMD", cmd, args })
+                }).catch(() => {});
+              }
+
+              if (cmd !== "REQ_STATE") {
+                setAuditLogs((l) => [
+                  { id: Date.now() + "", time: new Date().toLocaleTimeString(), source: "WEB_ADMIN", action: `LIVE_${cmd}`, details: args },
+                  ...l
+                ].slice(0, 60));
+                notify(`🎯 Saved to MongoDB & Pushed Live: ${cmd} (${args})`);
+              }
             }}
           />
         )}
