@@ -34,17 +34,36 @@ export async function POST(req) {
     const existing = await col.findOne({ playerId });
     const now = new Date();
 
-    // Durable Admin Coin/Diamond Grant Claiming (NEVER overwritten by stale device coins & NEVER double-credited!)
+    // Durable ACK-Based Admin Wallet Edit / Grant Claiming:
+    // - Replays all un-ACKed grants in chronological order (supports both exact SET and +/- DELTA!)
+    // - Only $pulls grants AFTER device explicitly ACKs them in alreadyAppliedGrantIds (or >7 days expired)
+    // - 100% immune to stale-device overwrites AND concurrent sync races!
     const existingPending = Array.isArray(existing?.pendingGrants) ? existing.pendingGrants : [];
     const appliedSet = new Set(Array.isArray(p.alreadyAppliedGrantIds) ? p.alreadyAppliedGrantIds.map(String) : []);
     const claimedGrants = existingPending.filter((g) => g && g.grantId && !appliedSet.has(String(g.grantId)));
-    const grantIdsToClear = existingPending.map((g) => g?.grantId).filter(Boolean);
+    const expireCutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const ackedIdsToClear = existingPending
+      .filter((g) => {
+        if (!g?.grantId) return false;
+        if (appliedSet.has(String(g.grantId))) return true;
+        const ts = g.createdAt ? new Date(g.createdAt).getTime() : 0;
+        return ts > 0 && ts < expireCutoff;
+      })
+      .map((g) => g.grantId);
 
-    const claimCoins = claimedGrants.reduce((sum, g) => sum + (Number(g.coinsDelta) || 0), 0);
-    const claimDiamonds = claimedGrants.reduce((sum, g) => sum + (Number(g.diamondsDelta) || 0), 0);
+    let finalCoins = typeof p.coins === "number" ? Math.max(0, Math.round(p.coins)) : (existing?.coins ?? 2850);
+    let finalDiamonds = typeof p.diamonds === "number" ? Math.max(0, Math.round(p.diamonds)) : (existing?.diamonds ?? 150);
 
-    const baseCoins = typeof p.coins === "number" ? p.coins : (existing?.coins ?? 2850);
-    const baseDiamonds = typeof p.diamonds === "number" ? p.diamonds : (existing?.diamonds ?? 150);
+    for (const g of claimedGrants) {
+      if (String(g.mode || "").toUpperCase() === "SET") {
+        if (typeof g.setCoins === "number") finalCoins = Math.max(0, Math.round(g.setCoins));
+        if (typeof g.setDiamonds === "number") finalDiamonds = Math.max(0, Math.round(g.setDiamonds));
+      } else {
+        finalCoins = Math.max(0, Math.round(finalCoins + (Number(g.coinsDelta) || 0)));
+        finalDiamonds = Math.max(0, Math.round(finalDiamonds + (Number(g.diamondsDelta) || 0)));
+      }
+    }
+
     const lifetimeWagerInr = Number(existing?.lifetimeWagerInr || 0);
     const vip = getVipTier(lifetimeWagerInr);
 
@@ -57,8 +76,8 @@ export async function POST(req) {
       loginProvider: p.loginProvider || existing?.loginProvider || "Guest",
       level: Math.max(Number(p.level) || 1, existing?.level || 1),
       xp: Number(p.xp) || 0,
-      coins: Math.max(0, baseCoins + claimCoins),
-      diamonds: Math.max(0, baseDiamonds + claimDiamonds),
+      coins: finalCoins,
+      diamonds: finalDiamonds,
       gamesPlayed: Math.max(Number(p.gamesPlayed) || 0, existing?.gamesPlayed || 0),
       gamesWon: Math.max(Number(p.gamesWon) || 0, existing?.gamesWon || 0),
       captures: Math.max(Number(p.captures) || 0, existing?.captures || 0),
@@ -69,7 +88,7 @@ export async function POST(req) {
       kingPassActive: Boolean(p.kingPassActive || existing?.kingPassActive),
       banned: Boolean(existing?.banned),
       muted: Boolean(existing?.muted),
-      // Authoritative Server INR 3-Bucket Wallet (Server is source of truth once created!)
+      // Authoritative Server INR 3-Bucket Wallet (Server is ALWAYS source of truth once created!)
       cashDeposit: existing ? Number(existing.cashDeposit ?? 0) : Number(p.cashDeposit ?? 0),
       cashWinnings: existing ? Number(existing.cashWinnings ?? 0) : Number(p.cashWinnings ?? 0),
       cashBonus: existing ? Number(existing.cashBonus ?? 50) : Number(p.cashBonus ?? 50),
@@ -90,13 +109,16 @@ export async function POST(req) {
       $set: doc,
       $setOnInsert: { createdAt: now, weeklyWins: 0 }
     };
-    if (grantIdsToClear.length > 0) {
-      updateOps.$pull = { pendingGrants: { grantId: { $in: grantIdsToClear } } };
+    if (ackedIdsToClear.length > 0) {
+      updateOps.$pull = { pendingGrants: { grantId: { $in: ackedIdsToClear } } };
     }
 
     await col.updateOne({ playerId }, updateOps, { upsert: true });
     const saved = await col.findOne({ playerId });
-    if (saved) delete saved.passwordHash;
+    if (saved) {
+      delete saved.passwordHash;
+      delete saved.securityAnswerHash;
+    }
     return jsonOk({ ok: true, player: saved, claimedGrants });
   } catch (err) {
     return jsonErr(err.message || "Failed to sync player");

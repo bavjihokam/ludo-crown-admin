@@ -8,6 +8,8 @@ export default function RmgAdminPanel({
   onPushConfig,
   onNotify,
   onPublishCashSync,
+  onPublishGrant,
+  onEditPlayerWallet,
   onRefreshParent
 }) {
   const [subTab, setSubTab] = useState("deposits");
@@ -149,27 +151,51 @@ export default function RmgAdminPanel({
     }
   }
 
-  async function handleManualCashAdjust(sign) {
+  async function handleManualCashAdjust(actionType) {
     if (!adjPlayerId) return;
-    const amt = Math.abs(Number(adjAmount) || 0) * sign;
-    if (!amt) return;
+    const rawAmt = Number(adjAmount);
+    if (Number.isNaN(rawAmt) || (actionType !== "SET" && rawAmt === 0)) return;
+    const absAmt = Math.abs(rawAmt);
+    const signedAmt = actionType === "DEBIT" ? -absAmt : absAmt;
+
     const payload = {
       playerId: adjPlayerId,
-      reason: adjReason || "Admin INR Adjustment",
-      cashDepositDelta: adjBucket === "DEPOSIT" ? amt : 0,
-      cashWinningsDelta: adjBucket === "WINNINGS" ? amt : 0,
-      cashBonusDelta: adjBucket === "BONUS" ? amt : 0
+      mode: actionType === "SET" ? "SET" : "DELTA",
+      reason: adjReason || "Admin User-Wise Wallet Update",
+      source: "WEB_ADMIN"
     };
+
+    if (actionType === "SET") {
+      if (adjBucket === "DEPOSIT") payload.setCashDeposit = absAmt;
+      else if (adjBucket === "WINNINGS") payload.setCashWinnings = absAmt;
+      else if (adjBucket === "BONUS") payload.setCashBonus = absAmt;
+      else if (adjBucket === "DIAMONDS") payload.setDiamonds = Math.round(absAmt);
+      else if (adjBucket === "COINS") payload.setCoins = Math.round(absAmt);
+    } else {
+      if (adjBucket === "DEPOSIT") payload.cashDepositDelta = signedAmt;
+      else if (adjBucket === "WINNINGS") payload.cashWinningsDelta = signedAmt;
+      else if (adjBucket === "BONUS") payload.cashBonusDelta = signedAmt;
+      else if (adjBucket === "DIAMONDS") payload.diamondsDelta = Math.round(signedAmt);
+      else if (adjBucket === "COINS") payload.coinsDelta = Math.round(signedAmt);
+    }
+
     const res = await fetch("/api/players", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
     }).then((r) => r.json());
     if (res.ok) {
-      onPublishCashSync?.(adjPlayerId, `💵 Admin ${amt > 0 ? "Credited +" : "Debited "}₹${Math.abs(amt)} (${adjBucket})`);
-      onNotify?.(`💵 Updated ${adjPlayerId}: ${amt > 0 ? "+" : ""}₹${amt} in ${adjBucket}`);
+      const unit = adjBucket === "DIAMONDS" ? "💎" : adjBucket === "COINS" ? "🪙" : "₹";
+      const label = actionType === "SET" ? `Set = ${unit}${absAmt}` : `${signedAmt > 0 ? "+" : "-"}${unit}${absAmt}`;
+      onPublishCashSync?.(adjPlayerId, `💼 Admin Updated ${adjBucket}: ${label}`);
+      if (res.grant && actionType !== "SET") {
+        onPublishGrant?.(res.grant.coinsDelta || 0, res.grant.diamondsDelta || 0, payload.reason, adjPlayerId, res.grant.grantId || "");
+      }
+      onNotify?.(`✅ Updated ${adjPlayerId}: ${adjBucket} ${label}`);
       refreshAll();
       onRefreshParent?.();
+    } else {
+      onNotify?.(`⚠️ ${res.error || "Update failed"}`);
     }
   }
 
@@ -493,10 +519,23 @@ export default function RmgAdminPanel({
               </div>
             </div>
 
-            {/* Direct INR Credit/Debit Tool */}
+            {/* Direct User-Wise Diamonds / Real Money / Real Cash Editor */}
             <div className="rounded-2xl bg-royal-800/90 border border-royal-gold/60 p-4 space-y-3">
-              <h3 className="text-sm font-black text-royal-gold">💵 Direct INR Wallet Credit / Debit (MongoDB + Live Phone Push)</h3>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-black text-royal-gold">💼 User-Wise Diamonds, Real Money & Cash Update</h3>
+                {adjPlayerId && onEditPlayerWallet && (
+                  <button
+                    onClick={() => {
+                      const pl = dbPlayers.find((x) => x.playerId === adjPlayerId);
+                      if (pl) onEditPlayerWallet(pl);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-royal-gold text-slate-950 text-[11px] font-black"
+                  >
+                    ✏️ Edit All 5 Buckets
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <select
                   value={adjPlayerId}
                   onChange={(e) => setAdjPlayerId(e.target.value)}
@@ -504,7 +543,7 @@ export default function RmgAdminPanel({
                 >
                   {dbPlayers.map((p) => (
                     <option key={p.playerId} value={p.playerId}>
-                      {p.name} (Dep ₹{p.cashDeposit || 0} | Win ₹{p.cashWinnings || 0})
+                      {p.name} (💎{p.diamonds || 0} | Dep ₹{p.cashDeposit || 0} | Cash ₹{p.cashWinnings || 0})
                     </option>
                   ))}
                 </select>
@@ -513,18 +552,21 @@ export default function RmgAdminPanel({
                   onChange={(e) => setAdjBucket(e.target.value)}
                   className="bg-royal-900 border border-blue-700 rounded-xl px-2.5 py-2 text-xs text-white"
                 >
-                  <option value="DEPOSIT">Deposit Bucket ₹</option>
-                  <option value="WINNINGS">Winnings (Withdrawable) ₹</option>
-                  <option value="BONUS">Bonus Cash ₹</option>
+                  <option value="DEPOSIT">💵 Real Money (Deposit ₹)</option>
+                  <option value="WINNINGS">🏆 Real Cash (Winnings ₹ Withdrawable)</option>
+                  <option value="BONUS">🎁 Bonus Cash ₹</option>
+                  <option value="DIAMONDS">💎 Diamonds</option>
+                  <option value="COINS">🪙 Coins</option>
                 </select>
               </div>
               <div className="grid grid-cols-2 gap-2">
-                <input value={adjAmount} onChange={(e) => setAdjAmount(e.target.value)} placeholder="Amount ₹" className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs" />
+                <input value={adjAmount} onChange={(e) => setAdjAmount(e.target.value)} placeholder="Amount / Exact Value" className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs" />
                 <input value={adjReason} onChange={(e) => setAdjReason(e.target.value)} placeholder="Reason / Note" className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs" />
               </div>
-              <div className="grid grid-cols-2 gap-2">
-                <button onClick={() => handleManualCashAdjust(1)} className="py-2 rounded-xl bg-emerald-600 font-black text-xs">+ CREDIT ₹</button>
-                <button onClick={() => handleManualCashAdjust(-1)} className="py-2 rounded-xl bg-red-700 font-black text-xs">- DEBIT ₹</button>
+              <div className="grid grid-cols-3 gap-2">
+                <button onClick={() => handleManualCashAdjust("CREDIT")} className="py-2 rounded-xl bg-emerald-600 font-black text-xs">+ CREDIT</button>
+                <button onClick={() => handleManualCashAdjust("DEBIT")} className="py-2 rounded-xl bg-red-700 font-black text-xs">- DEDUCT</button>
+                <button onClick={() => handleManualCashAdjust("SET")} className="py-2 rounded-xl bg-royal-gold text-slate-950 font-black text-xs">= SET EXACT</button>
               </div>
             </div>
           </div>

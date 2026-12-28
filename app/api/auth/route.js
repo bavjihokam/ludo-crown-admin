@@ -139,7 +139,7 @@ export async function POST(req) {
       }
       await col.updateOne(
         { playerId: found.playerId },
-        { $set: { passwordHash: hashPassword(newPassword), updatedAt: now } }
+        { $set: { passwordHash: hashPassword(newPassword), pendingGrants: [], updatedAt: now } }
       );
       const freshToken = signAuthToken({ playerId: found.playerId, userCode: found.userCode || "", name: found.name || "" });
       const fresh = await col.findOne({ playerId: found.playerId });
@@ -257,6 +257,7 @@ export async function POST(req) {
               passwordHash: hashPassword(password),
               userCode: found.userCode || makeUserCode(found.playerId),
               deviceId: deviceId || found.deviceId || "",
+              pendingGrants: [],
               updatedAt: now
             }
           }
@@ -270,6 +271,7 @@ export async function POST(req) {
             $set: {
               deviceId: deviceId || found.deviceId || "",
               userCode: found.userCode || makeUserCode(found.playerId),
+              pendingGrants: [],
               updatedAt: now
             }
           }

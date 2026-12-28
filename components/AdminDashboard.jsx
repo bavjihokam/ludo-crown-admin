@@ -6,6 +6,7 @@ import LiveBoardDirector from "./LiveBoardDirector";
 import RmgAdminPanel from "./RmgAdminPanel";
 import ProOpsAdminPanel from "./ProOpsAdminPanel";
 import AnalyticsEnterprisePanel from "./AnalyticsEnterprisePanel";
+import UserWalletEditModal from "./UserWalletEditModal";
 
 const DEFAULT_CONFIG = {
   configRev: 0,
@@ -125,6 +126,8 @@ export default function AdminDashboard() {
   const [newPromo, setNewPromo] = useState({ code: "", coins: "5000", diamonds: "50" });
   const [banName, setBanName] = useState("");
   const [newPin, setNewPin] = useState("");
+  const [userSearch, setUserSearch] = useState("");
+  const [editingPlayer, setEditingPlayer] = useState(null);
 
   const bridgeRef = useRef(null);
   const configRef = useRef(DEFAULT_CONFIG);
@@ -283,7 +286,7 @@ export default function AdminDashboard() {
       <main className="min-h-screen flex items-center justify-center p-4">
         <div className="w-full max-w-md rounded-2xl bg-royal-800/95 border-2 border-royal-gold p-6 shadow-2xl text-center">
           <div className="inline-block px-5 py-1.5 rounded-lg bg-gradient-to-b from-red-600 to-red-900 border border-royal-gold text-royal-gold font-black text-sm mb-4">
-            🛡️ LUDO CROWN v5.0 RMG — WEB SUPER ADMIN
+            🛡️ LUDO CROWN v7.2 RMG — WEB SUPER ADMIN
           </div>
           <p className="text-blue-200 text-xs mb-4">
             Real-Time Cloud Synced with Android App ({cloudMsg})
@@ -382,6 +385,8 @@ export default function AdminDashboard() {
             onPushConfig={(action, details, updater) => pushUpdate(action, details, updater)}
             onNotify={notify}
             onPublishCashSync={(pid, msg) => bridgeRef.current?.publishCashWalletPush(pid, msg)}
+            onPublishGrant={(c, d, note, pid, gid) => bridgeRef.current?.publishRemoteGrant(c, d, note, pid, gid)}
+            onEditPlayerWallet={(pl) => setEditingPlayer(pl)}
             onRefreshParent={refreshFromMongo}
           />
         )}
@@ -780,25 +785,61 @@ export default function AdminDashboard() {
 
         {activeTab === "users" && (
           <>
-            <SectionCard title={`🍃 MongoDB Atlas Registered Players (${dbPlayers.length})`}>
+            <SectionCard title={`🍃 MongoDB Atlas Registered Players (${dbPlayers.length}) — User-Wise Diamonds, Real Money & Cash Editor`}>
+              <div className="flex flex-wrap gap-2">
+                <input
+                  value={userSearch}
+                  onChange={(e) => setUserSearch(e.target.value)}
+                  placeholder="🔍 Search player by Name, ID, Phone/Email, or LC-Code..."
+                  className="flex-1 min-w-[200px] bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs text-white"
+                />
+                <button
+                  onClick={refreshFromMongo}
+                  className="px-3 py-2 rounded-xl bg-blue-700 hover:bg-blue-600 border border-royal-gold text-xs font-black"
+                >
+                  🔄 Refresh Players
+                </button>
+              </div>
               {dbPlayers.length === 0 ? (
-                <p className="text-xs text-blue-200">No players synced yet — launch Ludo Crown v4.2 on your phone to sync automatically into MongoDB!</p>
+                <p className="text-xs text-blue-200">No players synced yet — launch Ludo Crown on your phone to sync automatically into MongoDB!</p>
               ) : (
                 <div className="space-y-2">
-                  {dbPlayers.map((pl) => (
-                    <div key={pl.playerId} className="flex flex-wrap items-center justify-between gap-2 bg-royal-900 rounded-xl px-3 py-2 border border-blue-800">
+                  {dbPlayers
+                    .filter((pl) => {
+                      const q = userSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        String(pl.name || "").toLowerCase().includes(q) ||
+                        String(pl.playerId || "").toLowerCase().includes(q) ||
+                        String(pl.userCode || "").toLowerCase().includes(q)
+                      );
+                    })
+                    .map((pl) => (
+                    <div key={pl.playerId} className="flex flex-wrap items-center justify-between gap-2 bg-royal-900 rounded-xl px-3 py-2.5 border border-blue-800">
                       <div>
-                        <p className="font-black text-sm text-royal-gold">{pl.name} <span className="text-[10px] text-blue-300">({pl.playerId})</span></p>
-                        <p className="text-xs text-blue-200">
-                          Lv.{pl.level} • Wins: {pl.gamesWon}/{pl.gamesPlayed} • 🪙 {Number(pl.coins || 0).toLocaleString()} • 💎 {pl.diamonds}
+                        <p className="font-black text-sm text-royal-gold">
+                          {pl.name}{" "}
+                          <span className="text-[10px] text-blue-300">
+                            ({pl.playerId}{pl.userCode ? ` • ${pl.userCode}` : ""})
+                          </span>
+                          {pl.banned && <span className="ml-1.5 px-1.5 py-0.5 rounded bg-red-700 text-[10px] text-white">BANNED</span>}
+                        </p>
+                        <p className="text-xs text-blue-200 mt-0.5">
+                          Lv.{pl.level} • W:{pl.gamesWon}/{pl.gamesPlayed} •{" "}
+                          <span className="text-yellow-300 font-black">🪙 {Number(pl.coins || 0).toLocaleString()}</span> •{" "}
+                          <span className="text-cyan-300 font-black">💎 {Number(pl.diamonds || 0).toLocaleString()}</span>
                           {" • "}
                           <span className="text-emerald-400 font-black">
-                            💵 ₹{Math.round((pl.cashDeposit || 0) + (pl.cashWinnings || 0) + (pl.cashBonus || 0))} (Dep ₹{pl.cashDeposit || 0} | Win ₹{pl.cashWinnings || 0} | Bon ₹{pl.cashBonus || 0})
+                            💵 ₹{Math.round((Number(pl.cashDeposit || 0) + Number(pl.cashWinnings || 0) + Number(pl.cashBonus || 0)) * 100) / 100} (Dep ₹{pl.cashDeposit || 0} | Cash ₹{pl.cashWinnings || 0} | Bon ₹{pl.cashBonus || 0})
                           </span>
                           {" • KYC: "}{pl.kycStatus || "UNVERIFIED"}
                         </p>
                       </div>
-                      <div className="flex gap-1.5">
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          onClick={() => setEditingPlayer(pl)}
+                          className="px-3 py-1.5 rounded-lg bg-gradient-to-b from-royal-gold to-amber-500 text-slate-950 text-xs font-black shadow"
+                        >✏️ Edit Wallet</button>
                         <button
                           onClick={async () => {
                             const res = await fetch("/api/players", {
@@ -810,7 +851,7 @@ export default function AdminDashboard() {
                             refreshFromMongo();
                             notify(`🪙 Credited +5,000 Coins to ${pl.name} (Durable MongoDB Queue)!`);
                           }}
-                          className="px-2.5 py-1 rounded-lg bg-green-700 text-xs font-black"
+                          className="px-2.5 py-1.5 rounded-lg bg-green-700 text-xs font-black"
                         >+5K 🪙</button>
                         <button
                           onClick={async () => {
@@ -824,7 +865,7 @@ export default function AdminDashboard() {
                             if (res?.ok) notify(`🔑 Password reset for ${pl.name} → "${tempPass.trim()}"`);
                             else notify(`⚠️ ${res?.error || "Reset failed"}`);
                           }}
-                          className="px-2.5 py-1 rounded-lg bg-amber-600 text-xs font-black"
+                          className="px-2.5 py-1.5 rounded-lg bg-amber-600 text-xs font-black"
                         >🔑 Pass</button>
                         <button
                           onClick={async () => {
@@ -832,7 +873,7 @@ export default function AdminDashboard() {
                             refreshFromMongo();
                             notify(`${pl.banned ? "Unbanned" : "Banned"} ${pl.name} in MongoDB!`);
                           }}
-                          className={`px-2.5 py-1 rounded-lg text-xs font-black ${pl.banned ? "bg-emerald-700" : "bg-red-700"}`}
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-black ${pl.banned ? "bg-emerald-700" : "bg-red-700"}`}
                         >{pl.banned ? "UNBAN" : "BAN"}</button>
                       </div>
                     </div>
@@ -911,6 +952,16 @@ export default function AdminDashboard() {
           </>
         )}
       </main>
+
+      {/* User-Wise Full 5-Bucket Wallet Editor Modal (Diamonds, Coins, Real Money Deposit, Real Cash Winnings, Bonus) */}
+      <UserWalletEditModal
+        player={editingPlayer}
+        onClose={() => setEditingPlayer(null)}
+        onSaved={() => refreshFromMongo()}
+        onNotify={notify}
+        onPublishCashSync={(pid, msg) => bridgeRef.current?.publishCashWalletPush(pid, msg)}
+        onPublishGrant={(c, d, note, pid, gid) => bridgeRef.current?.publishRemoteGrant(c, d, note, pid, gid)}
+      />
     </div>
   );
 }
