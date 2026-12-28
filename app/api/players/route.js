@@ -4,9 +4,15 @@ export async function OPTIONS() {
   return new Response(null, { status: 204, headers: CORS_HEADERS });
 }
 
-export async function GET() {
+export async function GET(req) {
   try {
     const db = await getDb();
+    const { searchParams } = new URL(req.url);
+    const playerId = searchParams.get("playerId");
+    if (playerId) {
+      const player = await db.collection("players").findOne({ playerId: playerId.trim() });
+      return jsonOk({ ok: true, player: player || null });
+    }
     const players = await db
       .collection("players")
       .find({})
@@ -34,7 +40,8 @@ export async function PATCH(req) {
       noAds,
       kingPassActive,
       kycStatus,
-      reason = "Admin DB Update"
+      reason = "Admin DB Update",
+      source = "WEB_ADMIN"
     } = body;
     if (!playerId) return jsonErr("playerId required", 400);
 
@@ -47,15 +54,29 @@ export async function PATCH(req) {
     if (typeof kingPassActive === "boolean") setFields.kingPassActive = kingPassActive;
     if (typeof kycStatus === "string") setFields.kycStatus = kycStatus;
 
+    const cDelta = Number(coinsDelta) || 0;
+    const dDelta = Number(diamondsDelta) || 0;
     const incFields = {};
-    if (Number(coinsDelta)) incFields.coins = Number(coinsDelta);
-    if (Number(diamondsDelta)) incFields.diamonds = Number(diamondsDelta);
+    if (cDelta) incFields.coins = cDelta;
+    if (dDelta) incFields.diamonds = dDelta;
     if (Number(cashDepositDelta)) incFields.cashDeposit = Number(cashDepositDelta);
     if (Number(cashWinningsDelta)) incFields.cashWinnings = Number(cashWinningsDelta);
     if (Number(cashBonusDelta)) incFields.cashBonus = Number(cashBonusDelta);
 
+    // Durable grant queue so Android app ALWAYS receives coins/diamonds on next sync/resume (zero overwrite, zero MQTT drop!)
+    let grant = null;
     const updateDoc = { $set: setFields };
     if (Object.keys(incFields).length > 0) updateDoc.$inc = incFields;
+    if (cDelta !== 0 || dDelta !== 0) {
+      grant = {
+        grantId: "GRT" + Date.now() + "_" + Math.floor(1000 + Math.random() * 9000),
+        coinsDelta: cDelta,
+        diamondsDelta: dDelta,
+        note: reason || "Admin Gift",
+        createdAt: now.toISOString()
+      };
+      updateDoc.$push = { pendingGrants: grant };
+    }
 
     const res = await db.collection("players").findOneAndUpdate(
       { playerId },
@@ -64,11 +85,13 @@ export async function PATCH(req) {
     );
 
     // Clamp negative balances to 0 if needed
-    if (res && (res.cashDeposit < 0 || res.cashWinnings < 0 || res.cashBonus < 0)) {
+    if (res && (res.coins < 0 || res.diamonds < 0 || res.cashDeposit < 0 || res.cashWinnings < 0 || res.cashBonus < 0)) {
       await db.collection("players").updateOne(
         { playerId },
         {
           $set: {
+            coins: Math.max(0, Number(res.coins || 0)),
+            diamonds: Math.max(0, Number(res.diamonds || 0)),
             cashDeposit: Math.max(0, Number(res.cashDeposit || 0)),
             cashWinnings: Math.max(0, Number(res.cashWinnings || 0)),
             cashBonus: Math.max(0, Number(res.cashBonus || 0))
@@ -95,13 +118,13 @@ export async function PATCH(req) {
     }
 
     await db.collection("audit_logs").insertOne({
-      source: "WEB_ADMIN",
+      source,
       action: "PLAYER_DB_UPDATE",
-      details: `${playerId}: coins=${coinsDelta}, dep=₹${cashDepositDelta}, win=₹${cashWinningsDelta}, bon=₹${cashBonusDelta}, banned=${banned}, reason=${reason}`,
+      details: `${playerId}: coins=${cDelta}, diamonds=${dDelta}, dep=₹${cashDepositDelta}, win=₹${cashWinningsDelta}, bon=₹${cashBonusDelta}, banned=${banned}, reason=${reason}`,
       createdAt: now
     });
     const fresh = await db.collection("players").findOne({ playerId });
-    return jsonOk({ ok: true, player: fresh });
+    return jsonOk({ ok: true, player: fresh, grant });
   } catch (err) {
     return jsonErr(err.message || "Failed to update player");
   }

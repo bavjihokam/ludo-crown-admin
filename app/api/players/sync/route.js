@@ -19,6 +19,19 @@ export async function POST(req) {
 
     const existing = await col.findOne({ playerId });
     const now = new Date();
+
+    // Durable Admin Coin/Diamond Grant Claiming (NEVER overwritten by stale device coins & NEVER double-credited!)
+    const existingPending = Array.isArray(existing?.pendingGrants) ? existing.pendingGrants : [];
+    const appliedSet = new Set(Array.isArray(p.alreadyAppliedGrantIds) ? p.alreadyAppliedGrantIds.map(String) : []);
+    const claimedGrants = existingPending.filter((g) => g && g.grantId && !appliedSet.has(String(g.grantId)));
+    const grantIdsToClear = existingPending.map((g) => g?.grantId).filter(Boolean);
+
+    const claimCoins = claimedGrants.reduce((sum, g) => sum + (Number(g.coinsDelta) || 0), 0);
+    const claimDiamonds = claimedGrants.reduce((sum, g) => sum + (Number(g.diamondsDelta) || 0), 0);
+
+    const baseCoins = typeof p.coins === "number" ? p.coins : (existing?.coins ?? 2850);
+    const baseDiamonds = typeof p.diamonds === "number" ? p.diamonds : (existing?.diamonds ?? 150);
+
     const doc = {
       playerId,
       name: p.name || existing?.name || "Player 1",
@@ -26,8 +39,8 @@ export async function POST(req) {
       loginProvider: p.loginProvider || existing?.loginProvider || "Guest",
       level: Math.max(Number(p.level) || 1, existing?.level || 1),
       xp: Number(p.xp) || 0,
-      coins: typeof p.coins === "number" ? p.coins : (existing?.coins ?? 2850),
-      diamonds: typeof p.diamonds === "number" ? p.diamonds : (existing?.diamonds ?? 150),
+      coins: Math.max(0, baseCoins + claimCoins),
+      diamonds: Math.max(0, baseDiamonds + claimDiamonds),
       gamesPlayed: Math.max(Number(p.gamesPlayed) || 0, existing?.gamesPlayed || 0),
       gamesWon: Math.max(Number(p.gamesWon) || 0, existing?.gamesWon || 0),
       captures: Math.max(Number(p.captures) || 0, existing?.captures || 0),
@@ -50,13 +63,17 @@ export async function POST(req) {
       updatedAt: now
     };
 
-    await col.updateOne(
-      { playerId },
-      { $set: doc, $setOnInsert: { createdAt: now } },
-      { upsert: true }
-    );
+    const updateOps = {
+      $set: doc,
+      $setOnInsert: { createdAt: now }
+    };
+    if (grantIdsToClear.length > 0) {
+      updateOps.$pull = { pendingGrants: { grantId: { $in: grantIdsToClear } } };
+    }
+
+    await col.updateOne({ playerId }, updateOps, { upsert: true });
     const saved = await col.findOne({ playerId });
-    return jsonOk({ ok: true, player: saved });
+    return jsonOk({ ok: true, player: saved, claimedGrants });
   } catch (err) {
     return jsonErr(err.message || "Failed to sync player");
   }

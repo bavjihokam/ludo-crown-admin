@@ -26,13 +26,22 @@ export async function POST(req) {
       return jsonErr("Missing config payload", 400);
     }
     const db = await getDb();
-    const clean = { ...DEFAULT_ADMIN_CONFIG, ...config, _id: "global_live_config", updatedAt: new Date() };
+    const existing = await db.collection("admin_config").findOne({ _id: "global_live_config" });
+    const now = new Date();
+    const nextRev = Math.max(Number(existing?.configRev || 0), Number(config.configRev || 0)) + 1;
+    const clean = {
+      ...DEFAULT_ADMIN_CONFIG,
+      ...config,
+      _id: "global_live_config",
+      configRev: nextRev,
+      updatedAt: now
+    };
     await db.collection("admin_config").replaceOne({ _id: "global_live_config" }, clean, { upsert: true });
     await db.collection("audit_logs").insertOne({
       source,
       action,
       details,
-      createdAt: new Date()
+      createdAt: now
     });
     return jsonOk({ ok: true, config: clean });
   } catch (err) {

@@ -6,6 +6,7 @@ import LiveBoardDirector from "./LiveBoardDirector";
 import RmgAdminPanel from "./RmgAdminPanel";
 
 const DEFAULT_CONFIG = {
+  configRev: 0,
   adminPin: "2580",
   maintenanceMode: false,
   maintenanceMessage: "Scheduled Server Upgrade in progress. Back in 10 minutes!",
@@ -97,6 +98,7 @@ export default function AdminDashboard() {
   const [toast, setToast] = useState("");
 
   // Form states
+  const [grantTarget, setGrantTarget] = useState("ALL");
   const [grantCoins, setGrantCoins] = useState("5000");
   const [grantDiamonds, setGrantDiamonds] = useState("50");
   const [grantNote, setGrantNote] = useState("Super Admin Gift 🎁");
@@ -105,6 +107,10 @@ export default function AdminDashboard() {
   const [newPin, setNewPin] = useState("");
 
   const bridgeRef = useRef(null);
+  const configRef = useRef(DEFAULT_CONFIG);
+  useEffect(() => {
+    configRef.current = config;
+  }, [config]);
 
   async function fetchLiveMatchFromMongo() {
     try {
@@ -120,15 +126,20 @@ export default function AdminDashboard() {
   async function refreshFromMongo() {
     try {
       const [hRes, cRes, pRes, mRes, aRes, lmRes] = await Promise.all([
-        fetch("/api/health").then((r) => r.json()).catch(() => null),
-        fetch("/api/admin/config").then((r) => r.json()).catch(() => null),
-        fetch("/api/players").then((r) => r.json()).catch(() => null),
-        fetch("/api/matches").then((r) => r.json()).catch(() => null),
-        fetch("/api/admin/audit").then((r) => r.json()).catch(() => null),
-        fetch("/api/match/live").then((r) => r.json()).catch(() => null)
+        fetch("/api/health", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
+        fetch("/api/admin/config", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
+        fetch("/api/players", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
+        fetch("/api/matches", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
+        fetch("/api/admin/audit", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
+        fetch("/api/match/live", { cache: "no-store" }).then((r) => r.json()).catch(() => null)
       ]);
       if (hRes?.ok) setDbHealth(hRes);
-      if (cRes?.ok && cRes.config) setConfig((cur) => ({ ...cur, ...cRes.config }));
+      if (cRes?.ok && cRes.config) {
+        const merged = { ...DEFAULT_CONFIG, ...cRes.config };
+        configRef.current = merged;
+        setConfig(merged);
+        try { localStorage.setItem("ludo_crown_web_admin_cfg", JSON.stringify(merged)); } catch {}
+      }
       if (pRes?.ok && Array.isArray(pRes.players)) setDbPlayers(pRes.players);
       if (mRes?.ok && Array.isArray(mRes.matches)) setDbMatches(mRes.matches);
       if (lmRes?.ok && lmRes.liveMatch?.active) setLiveMatch(lmRes.liveMatch);
@@ -145,11 +156,15 @@ export default function AdminDashboard() {
   }
 
   useEffect(() => {
-    refreshFromMongo();
     try {
       const saved = localStorage.getItem("ludo_crown_web_admin_cfg");
-      if (saved) setConfig({ ...DEFAULT_CONFIG, ...JSON.parse(saved) });
+      if (saved) {
+        const parsed = { ...DEFAULT_CONFIG, ...JSON.parse(saved) };
+        configRef.current = parsed;
+        setConfig(parsed);
+      }
     } catch {}
+    refreshFromMongo();
 
     const bridge = new WebAdminMqttBridge({
       onStatus: (ok, msg) => {
@@ -159,7 +174,15 @@ export default function AdminDashboard() {
       onConfigReceived: (jsonStr) => {
         try {
           const parsed = JSON.parse(jsonStr);
-          setConfig((cur) => ({ ...cur, ...parsed }));
+          const incomingRev = Number(parsed.configRev || 0);
+          const currentRev = Number(configRef.current.configRev || 0);
+          if (incomingRev > 0 && currentRev > 0 && incomingRev < currentRev) {
+            return; // Ignore older retained MQTT snapshot
+          }
+          const merged = { ...configRef.current, ...parsed };
+          configRef.current = merged;
+          setConfig(merged);
+          try { localStorage.setItem("ludo_crown_web_admin_cfg", JSON.stringify(merged)); } catch {}
           setAuditLogs((logs) => [
             { id: Date.now() + "", time: new Date().toLocaleTimeString(), source: "ANDROID_APP", action: "CONFIG_RECEIVED", details: "Synced live update from Android App" },
             ...logs
@@ -195,18 +218,32 @@ export default function AdminDashboard() {
   }
 
   function pushUpdate(action, details, updater) {
-    setConfig((prev) => {
-      const next = typeof updater === "function" ? updater(prev) : { ...prev, ...updater };
-      try { localStorage.setItem("ludo_crown_web_admin_cfg", JSON.stringify(next)); } catch {}
-      bridgeRef.current?.publishConfig(next);
-      // Persist permanently to MongoDB Atlas!
-      fetch("/api/admin/config", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ config: next, action, details, source: "WEB_ADMIN" })
-      }).then(() => refreshFromMongo()).catch(() => {});
-      return next;
-    });
+    const prev = configRef.current;
+    const rawNext = typeof updater === "function" ? updater(prev) : { ...prev, ...updater };
+    const next = { ...rawNext, configRev: Number(prev.configRev || 0) + 1 };
+    configRef.current = next;
+    setConfig(next);
+    try { localStorage.setItem("ludo_crown_web_admin_cfg", JSON.stringify(next)); } catch {}
+    bridgeRef.current?.publishConfig(next);
+    // Persist permanently to MongoDB Atlas (outside setState updater so zero double-writes!)
+    fetch("/api/admin/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ config: next, action, details, source: "WEB_ADMIN" })
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res?.ok && res.config) {
+          const confirmed = { ...DEFAULT_CONFIG, ...res.config };
+          if (Number(confirmed.configRev || 0) >= Number(configRef.current.configRev || 0)) {
+            configRef.current = confirmed;
+            setConfig(confirmed);
+            bridgeRef.current?.publishConfig(confirmed);
+            try { localStorage.setItem("ludo_crown_web_admin_cfg", JSON.stringify(confirmed)); } catch {}
+          }
+        }
+      })
+      .catch(() => {});
     setAuditLogs((logs) => [
       { id: Date.now() + "", time: new Date().toLocaleTimeString(), source: "WEB_ADMIN", action, details },
       ...logs
@@ -472,23 +509,47 @@ export default function AdminDashboard() {
 
         {activeTab === "economy" && (
           <>
-            <SectionCard title="🎁 Remote Wallet Gift Push (Credits Connected Android Phones Live!)">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <SectionCard title="🎁 Remote Wallet Gift Push (Durable MongoDB Queue + Instant Live Delivery)">
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                <select
+                  value={grantTarget}
+                  onChange={(e) => setGrantTarget(e.target.value)}
+                  className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-sm text-white font-bold"
+                >
+                  <option value="ALL">🌐 ALL Registered Players ({dbPlayers.length})</option>
+                  {dbPlayers.map((pl) => (
+                    <option key={pl.playerId} value={pl.playerId}>
+                      👤 {pl.name} ({pl.playerId})
+                    </option>
+                  ))}
+                </select>
                 <input value={grantCoins} onChange={(e) => setGrantCoins(e.target.value)} placeholder="Coins" className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-sm" />
                 <input value={grantDiamonds} onChange={(e) => setGrantDiamonds(e.target.value)} placeholder="Diamonds" className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-sm" />
                 <input value={grantNote} onChange={(e) => setGrantNote(e.target.value)} placeholder="Notification Note" className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-sm" />
               </div>
               <button
-                onClick={() => {
+                onClick={async () => {
                   const c = Number(grantCoins) || 0;
                   const d = Number(grantDiamonds) || 0;
-                  bridgeRef.current?.publishRemoteGrant(c, d, grantNote);
-                  setAuditLogs((l) => [{ id: Date.now() + "", time: new Date().toLocaleTimeString(), source: "WEB_ADMIN", action: "REMOTE_GRANT", details: `+${c} coins, +${d} diamonds (${grantNote})` }, ...l]);
-                  notify(`🎁 Sent +${c} Coins & +${d} Diamonds to Android!`);
+                  if (!c && !d) return;
+                  const targets = grantTarget === "ALL" ? dbPlayers.map((p) => p.playerId) : [grantTarget];
+                  for (const pid of targets) {
+                    const res = await fetch("/api/players", {
+                      method: "PATCH",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ playerId: pid, coinsDelta: c, diamondsDelta: d, reason: grantNote || "Admin Gift" })
+                    }).then((r) => r.json()).catch(() => null);
+                    bridgeRef.current?.publishRemoteGrant(c, d, grantNote, pid, res?.grant?.grantId || "");
+                  }
+                  if (targets.length === 0) {
+                    bridgeRef.current?.publishRemoteGrant(c, d, grantNote, "ALL", "GRT" + Date.now());
+                  }
+                  refreshFromMongo();
+                  notify(`🎁 Credited +${c} Coins & +${d} Diamonds to ${grantTarget === "ALL" ? "ALL Players" : grantTarget}!`);
                 }}
                 className="w-full py-2.5 rounded-xl bg-gradient-to-b from-green-500 to-green-700 font-black text-sm border border-green-200"
               >
-                🚀 SEND REMOTE WALLET GIFT NOW
+                🚀 SEND DURABLE WALLET GIFT NOW
               </button>
             </SectionCard>
 
@@ -641,10 +702,14 @@ export default function AdminDashboard() {
                       <div className="flex gap-1.5">
                         <button
                           onClick={async () => {
-                            await fetch("/api/players", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ playerId: pl.playerId, coinsDelta: 5000, reason: "Admin +5K Credit" }) });
-                            bridgeRef.current?.publishRemoteGrant(5000, 0, "Admin MongoDB Gift +5,000 Coins!");
+                            const res = await fetch("/api/players", {
+                              method: "PATCH",
+                              headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify({ playerId: pl.playerId, coinsDelta: 5000, reason: "Admin +5K Credit" })
+                            }).then((r) => r.json()).catch(() => null);
+                            bridgeRef.current?.publishRemoteGrant(5000, 0, "Admin MongoDB Gift +5,000 Coins!", pl.playerId, res?.grant?.grantId || "");
                             refreshFromMongo();
-                            notify(`🪙 Credited +5,000 Coins to ${pl.name} in MongoDB!`);
+                            notify(`🪙 Credited +5,000 Coins to ${pl.name} (Durable MongoDB Queue)!`);
                           }}
                           className="px-2.5 py-1 rounded-lg bg-green-700 text-xs font-black"
                         >+5K 🪙</button>
