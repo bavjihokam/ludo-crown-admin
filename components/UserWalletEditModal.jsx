@@ -180,22 +180,22 @@ export default function UserWalletEditModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3">
-      <div className="w-full max-w-2xl max-h-[92vh] overflow-y-auto rounded-2xl bg-royal-800 border-2 border-royal-gold shadow-2xl p-4 sm:p-5 space-y-4">
-        <div className="flex items-start justify-between gap-2 border-b border-blue-800 pb-3">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-3">
+      <div className="w-full max-w-2xl max-h-[92vh] overflow-y-auto rounded-3xl royal-glass-card border-2 border-royal-gold/80 shadow-2xl p-4 sm:p-6 space-y-4">
+        <div className="flex items-start justify-between gap-2 border-b border-blue-700/50 pb-3">
           <div>
-            <h3 className="text-base font-black text-royal-gold">
+            <h3 className="text-base font-black bg-gradient-to-r from-yellow-200 to-amber-400 bg-clip-text text-transparent">
               💼 EDIT USER WALLET — {player.name}
             </h3>
             <p className="text-xs text-blue-200 mt-0.5">
               ID: <span className="font-mono text-white font-bold">{player.playerId}</span>
               {player.userCode ? ` • ${player.userCode}` : ""} • Total Real Money:{" "}
-              <span className="text-emerald-400 font-black">₹{curTotalCash.toLocaleString()}</span>
+              <span className="text-emerald-300 font-black">₹{curTotalCash.toLocaleString()}</span>
             </p>
           </div>
           <button
             onClick={onClose}
-            className="px-3 py-1 rounded-lg bg-red-700 hover:bg-red-600 text-xs font-black text-white"
+            className="px-3 py-1.5 rounded-xl bg-gradient-to-b from-red-600 to-red-800 border border-red-400/50 text-xs font-black text-white royal-btn-3d"
           >
             ✕ CLOSE
           </button>

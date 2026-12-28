@@ -359,12 +359,18 @@ export default function AdminDashboard() {
   if (!unlocked) {
     return (
       <main className="min-h-screen flex items-center justify-center p-4">
-        <div className="w-full max-w-md rounded-2xl bg-royal-800/95 border-2 border-royal-gold p-6 shadow-2xl text-center">
-          <div className="inline-block px-5 py-1.5 rounded-lg bg-gradient-to-b from-red-600 to-red-900 border border-royal-gold text-royal-gold font-black text-sm mb-4">
-            🛡️ LUDO CROWN v7.3 RMG — WEB SUPER ADMIN
+        <div className="w-full max-w-md rounded-3xl royal-glass-card border-2 border-royal-gold/80 p-7 text-center relative overflow-hidden">
+          <div className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-transparent via-yellow-300 to-transparent opacity-90" />
+          <div className="w-16 h-16 mx-auto mb-4 rounded-2xl bg-gradient-to-b from-yellow-300 via-amber-400 to-amber-600 p-[2px] shadow-lg shadow-amber-500/30">
+            <div className="w-full h-full rounded-[14px] bg-gradient-to-b from-royal-800 to-royal-950 flex items-center justify-center text-3xl">
+              👑
+            </div>
           </div>
-          <p className="text-blue-200 text-xs mb-4">
-            Server-Verified Super Admin Authentication
+          <div className="inline-block px-4 py-1 rounded-full bg-gradient-to-r from-red-700 via-red-600 to-red-700 border border-royal-gold/80 text-yellow-200 font-black text-xs tracking-wider mb-3 shadow">
+            LUDO CROWN v7.4 • SUPER ADMIN VAULT
+          </div>
+          <p className="text-blue-200/90 text-xs font-medium mb-5">
+            Server-Verified HMAC Authentication • MongoDB Atlas & Live MQTT
           </p>
           <input
             type="password"
@@ -372,14 +378,18 @@ export default function AdminDashboard() {
             value={pinInput}
             onChange={(e) => { setPinInput(e.target.value); setPinErr(""); }}
             onKeyDown={(e) => { if (e.key === "Enter") handlePinUnlock(); }}
-            placeholder="Enter Super Admin PIN"
-            className="w-full text-center text-2xl tracking-[0.4em] font-black bg-royal-900 border-2 border-royal-gold/70 rounded-xl py-3 px-4 text-royal-gold outline-none mb-3"
+            placeholder="••••"
+            className="w-full text-center text-2xl tracking-[0.45em] font-black bg-royal-950/90 border-2 border-blue-500/50 focus:border-royal-gold rounded-2xl py-3.5 px-4 text-royal-gold outline-none transition mb-3 shadow-inner"
           />
-          {pinErr && <p className="text-red-400 text-xs font-bold mb-3">{pinErr}</p>}
+          {pinErr && (
+            <p className="text-red-300 bg-red-950/70 border border-red-500/40 rounded-xl py-2 px-3 text-xs font-bold mb-3">
+              ⚠️ {pinErr}
+            </p>
+          )}
           <button
             disabled={unlocking}
             onClick={handlePinUnlock}
-            className="w-full py-3 rounded-full bg-gradient-to-b from-green-500 to-green-700 border-2 border-green-200 font-black text-white shadow-lg disabled:opacity-50"
+            className="w-full py-3.5 rounded-2xl bg-gradient-to-b from-emerald-400 via-emerald-500 to-emerald-700 border border-emerald-200/80 font-black text-white tracking-wide royal-btn-3d disabled:opacity-50"
           >
             {unlocking ? "⏳ VERIFYING PIN..." : "🔓 UNLOCK COMMAND CENTER"}
           </button>
@@ -390,38 +400,51 @@ export default function AdminDashboard() {
 
   return (
     <div className="min-h-screen flex flex-col">
-      <header className="sticky top-0 z-30 bg-royal-800/95 backdrop-blur border-b-2 border-royal-gold px-4 py-3 flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="text-lg font-black text-royal-gold tracking-wide">👑 LUDO CROWN v7.3 — SUPER ADMIN COMMAND CENTER</h1>
-          <p className="text-xs font-bold text-blue-200">
-            <span className={dbHealth.connected ? "text-emerald-400" : "text-red-400"}>
-              {dbHealth.connected ? `🍃 MongoDB Atlas (${dbHealth.database}) CONNECTED` : "🍃 MongoDB Connecting..."}
-            </span>
-            {" • "}
-            <span className={cloudOnline ? "text-green-400" : "text-yellow-400"}>{cloudMsg}</span>
-          </p>
+      <header className="sticky top-0 z-30 royal-header-glass border-b border-royal-gold/40 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-yellow-300 via-amber-400 to-amber-600 p-[1.5px] shadow-md shadow-amber-500/20 shrink-0">
+            <div className="w-full h-full rounded-[10px] bg-royal-900 flex items-center justify-center text-xl">👑</div>
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h1 className="text-base sm:text-lg font-black bg-gradient-to-r from-yellow-200 via-royal-gold to-amber-400 bg-clip-text text-transparent tracking-wide">
+                LUDO CROWN v7.4
+              </h1>
+              <span className="hidden sm:inline-block px-2 py-0.5 rounded-md bg-blue-500/20 border border-blue-400/40 text-[10px] font-black text-blue-200">
+                COMMAND CENTER
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold mt-0.5">
+              <span className={`inline-flex items-center gap-1.5 ${dbHealth.connected ? "text-emerald-300" : "text-red-400"}`}>
+                <span className={`w-2 h-2 rounded-full ${dbHealth.connected ? "bg-emerald-400 animate-pulse" : "bg-red-500"}`} />
+                {dbHealth.connected ? `Atlas (${dbHealth.database})` : "Connecting Atlas..."}
+              </span>
+              <span className="text-blue-400/50">•</span>
+              <span className={cloudOnline ? "text-emerald-300" : "text-amber-300"}>{cloudMsg}</span>
+            </div>
+          </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <span className={`px-3 py-1 rounded-full text-xs font-black ${config.maintenanceMode ? "bg-red-600" : "bg-green-700"}`}>
-            {config.maintenanceMode ? "🚧 MAINTENANCE ON" : "✅ LIVE"}
+          <span className={`px-3 py-1.5 rounded-full text-xs font-black border ${config.maintenanceMode ? "bg-red-600/90 border-red-300/60 text-white" : "bg-emerald-600/25 border-emerald-400/50 text-emerald-200"}`}>
+            {config.maintenanceMode ? "🚧 MAINTENANCE ON" : "● SYSTEM LIVE"}
           </span>
           {!cloudOnline && (
             <button
               onClick={() => bridgeRef.current?.reconnect()}
-              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-xs font-black"
+              className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-xs font-black royal-btn-3d"
             >
               🔌 Reconnect
             </button>
           )}
           <button
             onClick={() => pushUpdate("FORCE_SYNC_ALL", "Manual full config push to Android devices", (c) => c)}
-            className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 border border-royal-gold text-xs font-black"
+            className="px-3.5 py-1.5 rounded-xl bg-gradient-to-b from-blue-500 to-blue-700 border border-royal-gold/70 text-xs font-black royal-btn-3d"
           >
-            📡 Sync All Phones
+            📡 Sync Phones
           </button>
           <button
             onClick={() => { clearAdminToken(); setUnlocked(false); }}
-            className="px-3 py-1.5 rounded-lg bg-red-800 hover:bg-red-700 text-xs font-black"
+            className="px-3.5 py-1.5 rounded-xl bg-gradient-to-b from-red-600 to-red-800 border border-red-400/50 text-xs font-black royal-btn-3d"
           >
             🔒 Lock
           </button>
@@ -429,20 +452,20 @@ export default function AdminDashboard() {
       </header>
 
       {toast && (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 px-5 py-2 rounded-full bg-royal-900 border-2 border-royal-gold text-royal-gold font-black text-sm shadow-xl">
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-2xl royal-glass-card border-2 border-royal-gold text-yellow-200 font-black text-xs sm:text-sm shadow-2xl">
           {toast}
         </div>
       )}
 
-      <nav className="flex gap-2 overflow-x-auto bg-royal-900 px-4 py-2.5 border-b border-blue-900">
+      <nav className="flex gap-2 overflow-x-auto bg-royal-950/80 backdrop-blur-md px-4 sm:px-6 py-3 border-b border-blue-800/50">
         {TABS.map((t) => (
           <button
             key={t.id}
             onClick={() => setActiveTab(t.id)}
-            className={`shrink-0 px-3.5 py-2 rounded-xl text-xs font-black border transition ${
+            className={`shrink-0 px-3.5 py-2 rounded-xl text-xs font-black border transition-all ${
               activeTab === t.id
-                ? "bg-royal-gold text-slate-950 border-white"
-                : "bg-royal-700/70 text-white border-blue-800 hover:border-royal-gold"
+                ? "bg-gradient-to-b from-yellow-300 via-royal-gold to-amber-500 text-slate-950 border-yellow-100 shadow-lg shadow-amber-500/25 scale-[1.02]"
+                : "bg-royal-800/70 text-blue-100 border-blue-700/50 hover:border-royal-gold/70 hover:bg-royal-700/80"
             }`}
           >
             {t.icon} {t.label}
@@ -1114,18 +1137,24 @@ export default function AdminDashboard() {
 
 function KpiCard({ icon, label, value }) {
   return (
-    <div className="rounded-xl bg-royal-800 border border-royal-gold/60 p-3 text-center">
+    <div className="rounded-2xl royal-glass-card border border-royal-gold/45 hover:border-royal-gold/90 transition p-4 text-center relative overflow-hidden">
+      <div className="absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-transparent via-royal-gold/70 to-transparent" />
       <div className="text-2xl">{icon}</div>
-      <div className="text-base font-black text-royal-gold mt-1">{value}</div>
-      <div className="text-[11px] text-blue-200 font-semibold">{label}</div>
+      <div className="text-xl font-black bg-gradient-to-b from-yellow-200 to-amber-400 bg-clip-text text-transparent mt-1">
+        {value}
+      </div>
+      <div className="text-[11px] text-blue-200/90 font-bold tracking-wide uppercase mt-0.5">{label}</div>
     </div>
   );
 }
 
 function SectionCard({ title, children }) {
   return (
-    <section className="rounded-2xl bg-royal-800/90 border border-royal-gold/60 p-4 space-y-3 shadow-lg">
-      <h2 className="text-sm font-black text-royal-gold">{title}</h2>
+    <section className="rounded-2xl royal-glass-card border border-royal-gold/45 p-4 sm:p-5 space-y-3 relative overflow-hidden">
+      <div className="flex items-center gap-2 pb-2 border-b border-blue-700/40">
+        <span className="w-1.5 h-4 rounded-full bg-gradient-to-b from-yellow-300 to-amber-500" />
+        <h2 className="text-sm font-black text-yellow-200 tracking-wide">{title}</h2>
+      </div>
       {children}
     </section>
   );
@@ -1133,14 +1162,25 @@ function SectionCard({ title, children }) {
 
 function ToggleRow({ label, checked, onChange }) {
   return (
-    <label className="flex items-center justify-between bg-royal-900/70 rounded-xl px-3 py-2 cursor-pointer">
-      <span className="text-xs sm:text-sm font-bold text-white">{label}</span>
-      <input
-        type="checkbox"
-        checked={checked}
-        onChange={(e) => onChange(e.target.checked)}
-        className="w-5 h-5 accent-yellow-400"
-      />
-    </label>
+    <button
+      type="button"
+      onClick={() => onChange(!checked)}
+      className="w-full flex items-center justify-between gap-3 bg-royal-950/60 hover:bg-royal-900/80 border border-blue-800/50 rounded-xl px-3.5 py-2.5 text-left transition"
+    >
+      <span className="text-xs sm:text-sm font-bold text-slate-100">{label}</span>
+      <span
+        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors ${
+          checked
+            ? "bg-gradient-to-r from-emerald-500 to-green-400 border-emerald-200"
+            : "bg-slate-700/80 border-slate-500/60"
+        }`}
+      >
+        <span
+          className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-md transition-transform ${
+            checked ? "translate-x-5" : "translate-x-1"
+          }`}
+        />
+      </span>
+    </button>
   );
 }

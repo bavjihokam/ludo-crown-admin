@@ -147,18 +147,22 @@ export default function LiveBoardDirector({
 
   if (!liveMatch || !liveMatch.active) {
     return (
-      <div className="rounded-2xl bg-royal-800/90 border-2 border-royal-gold/60 p-6 text-center space-y-3">
-        <div className="text-4xl">📺🎲</div>
-        <h2 className="text-lg font-black text-royal-gold">WAITING FOR ACTIVE MATCH ON ANDROID...</h2>
-        <p className="text-xs text-blue-200 max-w-md mx-auto">
-          Start ANY match in Ludo Crown v7.3 (Online, Cash Ludo, Computer, Pass N Play, Friends, Team Up, or Tournament) — the live board loads instantly!
+      <div className="rounded-3xl royal-glass-card border-2 border-royal-gold/55 p-8 text-center space-y-4">
+        <div className="w-16 h-16 mx-auto rounded-2xl bg-gradient-to-b from-blue-600/30 to-royal-900 border border-royal-gold/60 flex items-center justify-center text-3xl shadow-lg">
+          🎲
+        </div>
+        <h2 className="text-lg font-black bg-gradient-to-r from-yellow-200 to-amber-400 bg-clip-text text-transparent">
+          WAITING FOR ACTIVE MATCH ON ANDROID...
+        </h2>
+        <p className="text-xs text-blue-200/90 max-w-md mx-auto leading-relaxed">
+          Start ANY match in Ludo Crown v7.4 (Online, Cash Ludo, Computer, Pass N Play, Friends, Team Up, or Tournament) — the live board mirrors here instantly!
         </p>
         <button
           onClick={() => {
             onSendCmd("REQ_STATE", "NOW");
             onRefreshLive?.();
           }}
-          className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 border border-royal-gold text-xs font-black"
+          className="px-5 py-2.5 rounded-xl bg-gradient-to-b from-blue-500 to-blue-700 border border-royal-gold/80 text-xs font-black royal-btn-3d"
         >
           ⚡ Instant Sync Board Now
         </button>
@@ -199,9 +203,9 @@ export default function LiveBoardDirector({
 
   return (
     <div className="space-y-4">
-      <div className="rounded-2xl bg-royal-800/95 border border-royal-gold/70 p-3 space-y-2">
+      <div className="rounded-2xl royal-glass-card border border-royal-gold/55 p-3.5 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-xs font-black text-royal-gold">
+          <h3 className="text-xs font-black text-yellow-200 tracking-wide">
             🎯 ACTIVE LIVE MATCHES SWITCHER ({liveMatches.length || 1} LIVE)
           </h3>
           <button
@@ -209,7 +213,7 @@ export default function LiveBoardDirector({
               onSendCmd("REQ_STATE", "NOW");
               onRefreshLive?.();
             }}
-            className="px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-[11px] font-black border border-royal-gold/60"
+            className="px-3 py-1.5 rounded-xl bg-gradient-to-b from-blue-500 to-blue-700 text-[11px] font-black border border-royal-gold/60 royal-btn-3d"
           >
             🔄 Refresh Rooms
           </button>
@@ -243,29 +247,30 @@ export default function LiveBoardDirector({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="rounded-2xl bg-royal-800/95 border-2 border-royal-gold p-4 space-y-3">
+        <div className="rounded-2xl royal-glass-card border-2 border-royal-gold/70 p-4 space-y-3">
           <div className="flex items-center justify-between">
             <div>
-              <span className="px-2 py-0.5 rounded bg-red-600 text-[10px] font-black mr-2">● LIVE MIRROR</span>
-              <span className="text-xs font-black text-royal-gold">{liveMatch.roomCode || "ROOM"} • {liveMatch.matchType} • {liveMatch.variant}</span>
+              <span className="px-2 py-0.5 rounded-full bg-red-600 text-[10px] font-black mr-2 shadow">● LIVE MIRROR</span>
+              <span className="text-xs font-black text-yellow-200">{liveMatch.roomCode || "ROOM"} • {liveMatch.matchType} • {liveMatch.variant}</span>
             </div>
-            <span className="text-xs font-bold text-green-400">
+            <span className="text-xs font-bold text-emerald-300">
               Turn: {players[liveMatch.currentTurnSeat]?.colorName || "—"} • Last Dice: {liveMatch.diceValue}
             </span>
           </div>
           {liveMatch.isCashMatch && (
-            <div className="rounded-xl bg-gradient-to-r from-emerald-900 to-emerald-700 border border-emerald-300 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="rounded-xl bg-gradient-to-r from-emerald-950 via-emerald-800 to-emerald-950 border border-emerald-300/80 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs shadow">
               <span className="font-black text-white">💵 REAL MONEY CASH TABLE</span>
               <span className="font-black text-yellow-300">
                 Entry ₹{liveMatch.cashEntryInr} • Pool ₹{liveMatch.cashPrizePoolInr} • House Rake ₹{liveMatch.cashRakeInr}
               </span>
             </div>
           )}
-          <p className="text-xs text-blue-200 bg-royal-900 rounded-lg px-3 py-1.5 font-bold">
+          <p className="text-xs text-blue-100 bg-royal-950/80 border border-blue-700/40 rounded-xl px-3 py-2 font-bold">
             {liveMatch.bannerText} {arms > 4 ? `(${arms}P Star Board — use Step Slider / Quick Teleport buttons!)` : "(Click any board cell to teleport selected Goti!)"}
           </p>
 
-          <svg viewBox="0 0 15 15" className="w-full max-w-[440px] mx-auto rounded-lg border-2 border-royal-gold bg-white select-none">
+          <div className="w-full max-w-[448px] mx-auto p-2 rounded-2xl bg-gradient-to-br from-amber-950 via-amber-800 to-amber-950 border-2 border-royal-gold shadow-2xl">
+          <svg viewBox="0 0 15 15" className="w-full rounded-xl border border-yellow-200/80 bg-white select-none">
             {arms > 4 ? (
               <g>
                 <rect x={0} y={0} width={15} height={15} fill="#0F172A" />
@@ -354,10 +359,11 @@ export default function LiveBoardDirector({
               })
             )}
           </svg>
+          </div>
         </div>
 
         <div className="space-y-4">
-          <div className="rounded-2xl bg-royal-800/95 border-2 border-royal-gold/70 p-4 space-y-3">
+          <div className="rounded-2xl royal-glass-card border-2 border-royal-gold/65 p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-black text-royal-gold">🎲 SET PLAYER DICE RESULT (NO AUTO-ROLL)</h3>
               <button
