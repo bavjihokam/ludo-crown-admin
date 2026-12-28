@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { getDb, jsonOk, jsonErr, CORS_HEADERS } from "../../../lib/mongodb";
+import { signAuthToken, verifyAuthToken, extractBearerToken } from "../../../lib/auth-token";
 
 export async function OPTIONS() {
   return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -44,7 +45,7 @@ export function computeVipTier(lifetimeWagerInr = 0) {
 
 function sanitizePlayer(doc) {
   if (!doc) return null;
-  const { passwordHash, ...safe } = doc;
+  const { passwordHash, securityAnswerHash, ...safe } = doc;
   const vip = computeVipTier(safe.lifetimeWagerInr || 0);
   return { ...safe, vipTier: vip.tier, vipCashbackPct: vip.cashbackPct };
 }
@@ -53,11 +54,110 @@ export async function POST(req) {
   try {
     const body = await req.json();
     const action = (body.action || "LOGIN").toUpperCase();
+    const db = await getDb();
+    const col = db.collection("players");
+    const now = new Date();
+
+    // 1. VERIFY SIGNED SESSION TOKEN
+    if (action === "VERIFY_SESSION") {
+      const token = extractBearerToken(req) || String(body.authToken || "").trim();
+      const claims = verifyAuthToken(token);
+      if (!claims?.playerId) return jsonErr("Invalid or expired session token", 401);
+      const found = await col.findOne({ playerId: claims.playerId });
+      if (!found) return jsonErr("Account not found", 404);
+      if (found.banned) return jsonErr("Account suspended by Super Admin", 403);
+      return jsonOk({ ok: true, valid: true, player: sanitizePlayer(found) });
+    }
+
+    // 2. ADMIN ONE-CLICK PASSWORD RESET (from Web Super Admin Users Tab!)
+    if (action === "ADMIN_RESET_PASSWORD") {
+      const targetPid = (body.playerId || "").trim();
+      const newPass = String(body.newPassword || "1234").trim();
+      if (!targetPid || newPass.length < 4) return jsonErr("playerId and 4+ char newPassword required", 400);
+      const res = await col.findOneAndUpdate(
+        { playerId: targetPid },
+        { $set: { passwordHash: hashPassword(newPass), updatedAt: now } },
+        { returnDocument: "after" }
+      );
+      if (!res) return jsonErr("Player not found", 404);
+      await db.collection("audit_logs").insertOne({
+        source: "WEB_ADMIN",
+        action: "ADMIN_PASSWORD_RESET",
+        details: `Reset password for ${targetPid}`,
+        createdAt: now
+      });
+      return jsonOk({ ok: true, message: `Password reset for ${res.name || targetPid}!` });
+    }
+
+    // 3. SELF-SERVICE CHANGE PASSWORD (requires Bearer token OR oldPassword!)
+    if (action === "CHANGE_PASSWORD") {
+      const rawId = (body.identifier || body.playerId || "").trim().toLowerCase();
+      const oldPassword = String(body.oldPassword || "").trim();
+      const newPassword = String(body.newPassword || "").trim();
+      if (newPassword.length < 4) return jsonErr("New password must be at least 4 characters", 400);
+
+      const bearerClaims = verifyAuthToken(extractBearerToken(req) || String(body.authToken || ""));
+      const found = await col.findOne({
+        $or: [
+          ...(bearerClaims?.playerId ? [{ playerId: bearerClaims.playerId }] : []),
+          ...(rawId ? [{ authIdentifier: rawId }, { playerId: rawId }, { linkedEmail: rawId }] : [])
+        ]
+      });
+      if (!found) return jsonErr("Account not found", 404);
+      if (found.passwordHash && oldPassword && !verifyPassword(oldPassword, found.passwordHash)) {
+        return jsonErr("Current password is incorrect!", 401);
+      }
+      if (!oldPassword && (!bearerClaims || bearerClaims.playerId !== found.playerId)) {
+        return jsonErr("Current password or valid session required", 401);
+      }
+
+      await col.updateOne(
+        { playerId: found.playerId },
+        { $set: { passwordHash: hashPassword(newPassword), updatedAt: now } }
+      );
+      const freshToken = signAuthToken({ playerId: found.playerId, userCode: found.userCode || "", name: found.name || "" });
+      return jsonOk({ ok: true, authToken: freshToken, message: "✅ Password updated successfully!" });
+    }
+
+    // 4. FORGOT PASSWORD (using Security Recovery Word set during Register)
+    if (action === "FORGOT_PASSWORD") {
+      const rawId = (body.identifier || "").trim().toLowerCase();
+      const answer = String(body.securityAnswer || "").trim().toLowerCase();
+      const newPassword = String(body.newPassword || "").trim();
+      if (!rawId || answer.length < 2 || newPassword.length < 4) {
+        return jsonErr("Enter Mobile/Email, Recovery Word, and 4+ char New Password", 400);
+      }
+      const found = await col.findOne({
+        $or: [{ authIdentifier: rawId }, { playerId: rawId }, { linkedEmail: rawId }]
+      });
+      if (!found) return jsonErr("Account not found!", 404);
+      if (!found.securityAnswerHash) {
+        return jsonErr("No Recovery Word set on this account. Ask Super Admin to reset your password!", 400);
+      }
+      if (!verifyPassword(answer, found.securityAnswerHash)) {
+        return jsonErr("Recovery Word did not match! Try again or contact Support.", 401);
+      }
+      await col.updateOne(
+        { playerId: found.playerId },
+        { $set: { passwordHash: hashPassword(newPassword), updatedAt: now } }
+      );
+      const freshToken = signAuthToken({ playerId: found.playerId, userCode: found.userCode || "", name: found.name || "" });
+      const fresh = await col.findOne({ playerId: found.playerId });
+      return jsonOk({
+        ok: true,
+        authToken: freshToken,
+        message: "✅ Password reset & logged in!",
+        player: sanitizePlayer(fresh)
+      });
+    }
+
+    // 5. REGISTER / LINK_GUEST / LOGIN
     const rawId = (body.identifier || body.email || body.phone || "").trim().toLowerCase();
     const password = String(body.password || "").trim();
     const displayName = (body.name || "").trim();
     const deviceId = (body.deviceId || "").trim();
     const oldGuestId = (body.oldPlayerId || "").trim();
+    const securityAnswer = String(body.securityAnswer || "").trim().toLowerCase();
 
     if (!rawId || rawId.length < 4) {
       return jsonErr("Enter a valid Mobile Number or Email ID", 400);
@@ -65,10 +165,6 @@ export async function POST(req) {
     if (password.length < 4) {
       return jsonErr("Password / PIN must be at least 4 characters", 400);
     }
-
-    const db = await getDb();
-    const col = db.collection("players");
-    const now = new Date();
 
     if (action === "REGISTER" || action === "LINK_GUEST") {
       const exists = await col.findOne({
@@ -78,7 +174,6 @@ export async function POST(req) {
         return jsonErr("Account already registered! Please switch to LOGIN.", 409);
       }
 
-      // If upgrading an existing Guest account, preserve their coins, cash wallet, skins & stats!
       const guestDoc = oldGuestId ? await col.findOne({ playerId: oldGuestId }) : null;
       const newPlayerId = rawId;
       const userCode = guestDoc?.userCode || makeUserCode(newPlayerId + Date.now());
@@ -90,6 +185,7 @@ export async function POST(req) {
         userCode,
         authIdentifier: rawId,
         passwordHash: hashPassword(password),
+        ...(securityAnswer.length >= 2 ? { securityAnswerHash: hashPassword(securityAnswer) } : {}),
         name: finalName,
         linkedEmail: rawId,
         loginProvider: rawId.includes("@") ? "Email" : "Phone",
@@ -126,17 +222,23 @@ export async function POST(req) {
         { $set: doc, $setOnInsert: { createdAt: now } },
         { upsert: true }
       );
-      if (guestDoc && oldGuestId !== newPlayerId) {
+      if (guestDoc && oldGuestId !== newPlayerId && !guestDoc.passwordHash) {
         await col.deleteOne({ playerId: oldGuestId });
       }
       const saved = await col.findOne({ playerId: newPlayerId });
+      const authToken = signAuthToken({ playerId: newPlayerId, userCode, name: finalName });
       await db.collection("audit_logs").insertOne({
         source: "AUTH",
         action: "ACCOUNT_REGISTERED",
         details: `${finalName} (${userCode} / ${newPlayerId})`,
         createdAt: now
       });
-      return jsonOk({ ok: true, message: `Account created! Your ID: ${userCode}`, player: sanitizePlayer(saved) });
+      return jsonOk({
+        ok: true,
+        authToken,
+        message: `Account created! Your ID: ${userCode}`,
+        player: sanitizePlayer(saved)
+      });
     }
 
     if (action === "LOGIN") {
@@ -147,7 +249,6 @@ export async function POST(req) {
         return jsonErr("Account not found! Tap Register to create a new account.", 404);
       }
       if (!found.passwordHash) {
-        // Legacy account without password yet — set password on first login to secure it!
         await col.updateOne(
           { playerId: found.playerId },
           {
@@ -161,7 +262,7 @@ export async function POST(req) {
           }
         );
       } else if (!verifyPassword(password, found.passwordHash)) {
-        return jsonErr("Incorrect password! Please try again.", 401);
+        return jsonErr("Incorrect password! Use Forgot Password or contact Support.", 401);
       } else {
         await col.updateOne(
           { playerId: found.playerId },
@@ -178,7 +279,17 @@ export async function POST(req) {
       if (fresh?.banned) {
         return jsonErr("This account has been suspended by Super Admin.", 403);
       }
-      return jsonOk({ ok: true, message: `Welcome back, ${fresh.name}!`, player: sanitizePlayer(fresh) });
+      const authToken = signAuthToken({
+        playerId: fresh.playerId,
+        userCode: fresh.userCode || "",
+        name: fresh.name || ""
+      });
+      return jsonOk({
+        ok: true,
+        authToken,
+        message: `Welcome back, ${fresh.name}!`,
+        player: sanitizePlayer(fresh)
+      });
     }
 
     return jsonErr("Unknown auth action", 400);

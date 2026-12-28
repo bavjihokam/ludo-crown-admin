@@ -814,6 +814,20 @@ export default function AdminDashboard() {
                         >+5K 🪙</button>
                         <button
                           onClick={async () => {
+                            const tempPass = window.prompt(`Enter new temporary password for ${pl.name} (4+ chars):`, "1234");
+                            if (!tempPass || tempPass.trim().length < 4) return;
+                            const res = await fetch("/api/auth", {
+                              method: "POST",
+                              headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify({ action: "ADMIN_RESET_PASSWORD", playerId: pl.playerId, newPassword: tempPass.trim() })
+                            }).then((r) => r.json()).catch(() => null);
+                            if (res?.ok) notify(`🔑 Password reset for ${pl.name} → "${tempPass.trim()}"`);
+                            else notify(`⚠️ ${res?.error || "Reset failed"}`);
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-amber-600 text-xs font-black"
+                        >🔑 Pass</button>
+                        <button
+                          onClick={async () => {
                             await fetch("/api/players", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ playerId: pl.playerId, banned: !pl.banned }) });
                             refreshFromMongo();
                             notify(`${pl.banned ? "Unbanned" : "Banned"} ${pl.name} in MongoDB!`);
