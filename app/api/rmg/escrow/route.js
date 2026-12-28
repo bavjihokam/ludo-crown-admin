@@ -182,6 +182,34 @@ export async function PATCH(req) {
         );
       }
 
+      // Lifetime Affiliate / Agent Partner Commission (auto-credit referrer from house rake!)
+      const rakeAmt = Number(esc.rakeInr || 0);
+      if (rakeAmt > 0 && pl?.referredBy) {
+        const agent = await db.collection("players").findOne({ referralCode: pl.referredBy });
+        if (agent && agent.playerId !== esc.playerId) {
+          const pct = Number(agent.affiliateRatePct ?? cfg.defaultAffiliatePercent ?? 15);
+          const commInr = Math.round(((rakeAmt * pct) / 100) * 100) / 100;
+          if (commInr > 0) {
+            await db.collection("players").updateOne(
+              { playerId: agent.playerId },
+              { $inc: { affiliateClaimableInr: commInr, affiliateTotalInr: commInr }, $set: { updatedAt: now } }
+            );
+            await db.collection("affiliate_commissions").insertOne({
+              commId: "COM" + Date.now(),
+              agentId: agent.playerId,
+              agentName: agent.name || agent.playerId,
+              fromPlayerId: esc.playerId,
+              fromPlayerName: esc.playerName,
+              roomCode: esc.roomCode,
+              rakeInr: rakeAmt,
+              ratePct: pct,
+              commissionInr: commInr,
+              createdAt: now
+            });
+          }
+        }
+      }
+
       if (payoutInr > 0) {
         await db.collection("wallet_transactions").insertOne({
           txnId: "ESC_W_" + Date.now(),

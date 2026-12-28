@@ -44,6 +44,21 @@ export async function POST(req) {
     if (amountInr < minDep || amountInr > maxDep) {
       return jsonErr(`Deposit must be between ₹${minDep} and ₹${maxDep}`, 400);
     }
+    // Responsible Gaming: Respect Player's Daily Self-Set Deposit Cap!
+    const plDoc = await db.collection("players").findOne({ playerId });
+    const dailyCap = Number(plDoc?.dailyDepositLimitInr || 0);
+    if (dailyCap > 0) {
+      const startOfDay = new Date();
+      startOfDay.setHours(0, 0, 0, 0);
+      const todayDeps = await db
+        .collection("deposit_requests")
+        .find({ playerId, status: { $in: ["PENDING", "APPROVED"] }, createdAt: { $gte: startOfDay } })
+        .toArray();
+      const spentToday = todayDeps.reduce((s, d) => s + Number(d.amountInr || 0), 0);
+      if (spentToday + amountInr > dailyCap) {
+        return jsonErr(`Responsible Gaming Limit: Daily cap ₹${dailyCap} reached (Today: ₹${spentToday})`, 403);
+      }
+    }
     if (isTestTopup && !cfg.rmgAllowTestTopup) {
       return jsonErr("Instant Test Top-Up is disabled by Admin. Please use Manual UPI UTR.", 403);
     }

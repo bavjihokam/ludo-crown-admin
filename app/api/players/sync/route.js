@@ -81,6 +81,7 @@ export async function POST(req) {
       lifetimeWagerInr,
       vipTier: vip.vipTier,
       vipCashbackPct: vip.vipCashbackPct,
+      dailyDepositLimitInr: typeof p.dailyDepositLimitInr === "number" ? Math.max(0, p.dailyDepositLimitInr) : Number(existing?.dailyDepositLimitInr || 0),
       lastActiveAt: now,
       updatedAt: now
     };

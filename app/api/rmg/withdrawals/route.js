@@ -66,6 +66,38 @@ export async function POST(req) {
     const now = new Date();
     const reqId = "WDR" + Date.now() + Math.floor(100 + Math.random() * 899);
 
+    // Compliance: Auto-TDS Calculation (when enabled in Super Admin) + Risk Scoring!
+    const tdsEnabled = Boolean(cfg.tdsEnabled);
+    const tdsPct = Number(cfg.tdsPercent ?? 30);
+    const tdsDeductedInr = tdsEnabled ? Math.round(((amountInr * tdsPct) / 100) * 100) / 100 : 0;
+    const netPayableInr = Math.max(0, Math.round((amountInr - tdsDeductedInr) * 100) / 100);
+    const tdsReceiptId = tdsEnabled ? "TDS" + Date.now().toString().slice(-7) : "";
+
+    const acctAgeHrs = player.createdAt ? (Date.now() - new Date(player.createdAt).getTime()) / 3600000 : 999;
+    let riskLevel = "LOW";
+    let riskReason = "";
+    if (acctAgeHrs < 24 && amountInr >= 500) {
+      riskLevel = "HIGH";
+      riskReason = `New account (${acctAgeHrs.toFixed(1)}h old) withdrawing ₹${amountInr}`;
+    } else if (player.kycStatus !== "VERIFIED" && amountInr >= 1000) {
+      riskLevel = "HIGH";
+      riskReason = `Unverified KYC requesting ₹${amountInr}`;
+    } else if (amountInr >= 2500) {
+      riskLevel = "MEDIUM";
+      riskReason = `High-roller payout ₹${amountInr}`;
+    }
+
+    if (riskLevel === "HIGH") {
+      await db.collection("fraud_alerts").insertOne({
+        type: "HIGH_RISK_WITHDRAWAL",
+        severity: "HIGH",
+        playerId,
+        playerName,
+        details: `${reqId}: ${riskReason}`,
+        createdAt: now
+      });
+    }
+
     // Deduct immediately into Escrow
     const updatedPlayer = await db.collection("players").findOneAndUpdate(
       { playerId, cashWinnings: { $gte: amountInr } },
@@ -79,6 +111,11 @@ export async function POST(req) {
       playerId,
       playerName,
       amountInr,
+      tdsDeductedInr,
+      netPayableInr,
+      tdsReceiptId,
+      riskLevel,
+      riskReason,
       method,
       upiId,
       bankAccount,
@@ -100,7 +137,7 @@ export async function POST(req) {
       amountInr: -amountInr,
       bucket: "WINNINGS",
       rakeInr: 0,
-      note: `Withdraw Request to ${method === "UPI" ? upiId : `Bank ${bankAccount.slice(-4)}`} (Pending)`,
+      note: `Withdraw ₹${amountInr}${tdsDeductedInr > 0 ? ` (TDS ₹${tdsDeductedInr} • Net ₹${netPayableInr} • ${tdsReceiptId})` : ""} to ${method === "UPI" ? upiId : `Bank ${bankAccount.slice(-4)}`} (Pending)`,
       status: "PENDING",
       createdAt: now
     });

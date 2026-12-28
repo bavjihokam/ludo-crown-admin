@@ -5,6 +5,7 @@ import { WebAdminMqttBridge } from "../lib/mqtt-admin-client";
 import LiveBoardDirector from "./LiveBoardDirector";
 import RmgAdminPanel from "./RmgAdminPanel";
 import ProOpsAdminPanel from "./ProOpsAdminPanel";
+import AnalyticsEnterprisePanel from "./AnalyticsEnterprisePanel";
 
 const DEFAULT_CONFIG = {
   configRev: 0,
@@ -69,11 +70,16 @@ const DEFAULT_CONFIG = {
   forceUpdateEnabled: false,
   apkDownloadUrl: "https://github.com/bavjihokam/ludo-crown-android/releases/latest",
   updateReleaseNotes: "Ludo Crown v6.0 Pro: Real Login, Supreme Score Mode, Live Chat, Multi-Match Control, Support Desk & Scheduled Tournaments!",
-  vipCashbackEnabled: true
+  vipCashbackEnabled: true,
+  tdsEnabled: false,
+  tdsPercent: 30,
+  defaultAffiliatePercent: 15,
+  turboMovesPerPlayer: 24
 };
 
 const TABS = [
   { id: "overview", icon: "📊", label: "Overview" },
+  { id: "analytics", icon: "📈", label: "Analytics, Clubs & Drops" },
   { id: "rmg", icon: "💵", label: "Real Money (RMG)" },
   { id: "proops", icon: "🎧", label: "Support, Escrow & Cups" },
   { id: "livegame", icon: "🎮", label: "Live Game Control" },
@@ -358,6 +364,17 @@ export default function AdminDashboard() {
 
       {/* Main Content */}
       <main className="flex-1 max-w-5xl w-full mx-auto p-4 space-y-4">
+        {activeTab === "analytics" && (
+          <AnalyticsEnterprisePanel
+            config={config}
+            dbPlayers={dbPlayers}
+            onPushConfig={(action, details, updater) => pushUpdate(action, details, updater)}
+            onNotify={notify}
+            onPublishCashSync={(pid, msg) => bridgeRef.current?.publishCashWalletPush(pid, msg)}
+            onRefreshParent={refreshFromMongo}
+          />
+        )}
+
         {activeTab === "rmg" && (
           <RmgAdminPanel
             config={config}

@@ -278,13 +278,20 @@ export default function RmgAdminPanel({
                         <span className="font-black text-amber-400 text-base">₹{Number(w.amountInr).toLocaleString()}</span>
                         <span className="font-black text-sm text-white">{w.playerName}</span>
                         <StatusBadge status={w.status} />
+                        {w.riskLevel && w.riskLevel !== "LOW" && (
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-black ${w.riskLevel === "HIGH" ? "bg-red-700 text-white" : "bg-amber-700 text-white"}`}>
+                            🚨 {w.riskLevel} RISK
+                          </span>
+                        )}
                       </div>
                       <p className="text-xs text-blue-200 mt-0.5">
                         {w.method === "UPI"
                           ? `UPI ID: ${w.upiId}`
                           : `Bank A/C: ${w.bankAccount} • IFSC: ${w.bankIfsc} • Holder: ${w.accountHolder}`}
+                        {w.tdsDeductedInr > 0 ? ` • TDS ₹${w.tdsDeductedInr} → Net Pay ₹${w.netPayableInr} (${w.tdsReceiptId})` : ""}
                         {w.payoutUtr ? ` • Payout UTR: ${w.payoutUtr}` : ""}
                       </p>
+                      {w.riskReason && <p className="text-[11px] text-red-300 font-bold">⚠️ {w.riskReason}</p>}
                     </div>
                     {w.status === "PENDING" && (
                       <div className="flex flex-wrap items-center gap-2">
