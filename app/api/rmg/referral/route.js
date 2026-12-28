@@ -9,6 +9,7 @@ export async function POST(req) {
     const body = await req.json();
     const playerId = (body.playerId || "").trim();
     const code = (body.referralCode || "").trim().toUpperCase();
+    const deviceId = (body.deviceId || "").trim();
     if (!playerId || code.length < 4) return jsonErr("Enter a valid Referral Code", 400);
 
     const db = await getDb();
@@ -18,6 +19,26 @@ export async function POST(req) {
     const me = await db.collection("players").findOne({ playerId });
     if (me?.referredBy) return jsonErr("You have already redeemed a referral code!", 400);
     if (me?.referralCode === code) return jsonErr("You cannot use your own referral code!", 400);
+
+    // Anti-Fraud: Device-ID multi-account referral farming blocker!
+    if (deviceId) {
+      const sameDeviceClaim = await db.collection("players").findOne({
+        deviceId,
+        playerId: { $ne: playerId },
+        referredBy: { $nin: ["", null] }
+      });
+      if (sameDeviceClaim) {
+        await db.collection("fraud_alerts").insertOne({
+          type: "MULTI_ACCOUNT_REFERRAL",
+          severity: "HIGH",
+          playerId,
+          playerName: me?.name || playerId,
+          details: `Device ${deviceId} already claimed referral on account ${sameDeviceClaim.playerId} (blocked code ${code})`,
+          createdAt: new Date()
+        });
+        return jsonErr("Fraud Guard: Referral bonus is limited to 1 account per device!", 403);
+      }
+    }
 
     const referrer = await db.collection("players").findOne({ referralCode: code });
     const now = new Date();

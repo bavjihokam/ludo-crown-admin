@@ -52,7 +52,14 @@ function tokenXY(armIndex, tokenId, prog, finishProgress) {
   return [c[0] + 0.5, c[1] + 0.5];
 }
 
-export default function LiveBoardDirector({ liveMatch, onSendCmd, onRefreshLive }) {
+export default function LiveBoardDirector({
+  liveMatch,
+  liveMatches = [],
+  selectedRoomCode = "",
+  onSelectRoom,
+  onSendCmd,
+  onRefreshLive
+}) {
   const [diceSeatIdx, setDiceSeatIdx] = useState(0);
   const [repeatLock, setRepeatLock] = useState(false);
   const [seatIdx, setSeatIdx] = useState(0);
@@ -120,13 +127,58 @@ export default function LiveBoardDirector({ liveMatch, onSendCmd, onRefreshLive 
   }
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <div className="space-y-4">
+      {/* MULTI-MATCH LIVE SWITCHER (Control 10+ Simultaneous Games Independently!) */}
+      <div className="rounded-2xl bg-royal-800/95 border border-royal-gold/70 p-3 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-xs font-black text-royal-gold">
+            🎯 ACTIVE LIVE MATCHES SWITCHER ({liveMatches.length || 1} LIVE)
+          </h3>
+          <button
+            onClick={() => {
+              onSendCmd("REQ_STATE", "NOW");
+              onRefreshLive?.();
+            }}
+            className="px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-[11px] font-black border border-royal-gold/60"
+          >
+            🔄 Refresh Rooms
+          </button>
+        </div>
+        {liveMatches.length > 0 && (
+          <div className="flex gap-2 overflow-x-auto pb-1">
+            {liveMatches.map((m) => {
+              const activeSel = (selectedRoomCode || liveMatch.roomCode) === m.roomCode;
+              return (
+                <button
+                  key={m.roomCode}
+                  onClick={() => onSelectRoom?.(m.roomCode)}
+                  className={`shrink-0 text-left px-3 py-2 rounded-xl border-2 text-xs transition ${
+                    activeSel
+                      ? "bg-emerald-900/90 border-royal-gold text-white"
+                      : "bg-royal-900 border-blue-800 text-blue-200 hover:border-royal-gold/70"
+                  }`}
+                >
+                  <div className="font-black text-royal-gold flex items-center gap-1.5">
+                    <span>{m.isCashMatch ? "💵" : "🎲"} {m.roomCode}</span>
+                    {m.isCashMatch && <span className="px-1.5 py-0.5 rounded bg-emerald-600 text-[10px] text-white">₹{m.cashPrizePoolInr}</span>}
+                  </div>
+                  <div className="text-[10px] text-blue-200 truncate max-w-[180px]">
+                    {m.matchType} • {m.variant} • {(m.playerNames || []).join(" vs ")}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
       {/* LEFT: Live 15x15 Interactive Board Mirror */}
       <div className="rounded-2xl bg-royal-800/95 border-2 border-royal-gold p-4 space-y-3">
         <div className="flex items-center justify-between">
           <div>
             <span className="px-2 py-0.5 rounded bg-red-600 text-[10px] font-black mr-2">● LIVE MIRROR</span>
-            <span className="text-xs font-black text-royal-gold">{liveMatch.matchType} • {liveMatch.variant}</span>
+            <span className="text-xs font-black text-royal-gold">{liveMatch.roomCode || "ROOM"} • {liveMatch.matchType} • {liveMatch.variant}</span>
           </div>
           <span className="text-xs font-bold text-green-400">
             Turn: {players[liveMatch.currentTurnSeat]?.colorName || "—"} • Last Dice: {liveMatch.diceValue}
@@ -411,6 +463,7 @@ export default function LiveBoardDirector({ liveMatch, onSendCmd, onRefreshLive 
             </button>
           </div>
         </div>
+      </div>
       </div>
     </div>
   );

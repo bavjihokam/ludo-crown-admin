@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { WebAdminMqttBridge } from "../lib/mqtt-admin-client";
 import LiveBoardDirector from "./LiveBoardDirector";
 import RmgAdminPanel from "./RmgAdminPanel";
+import ProOpsAdminPanel from "./ProOpsAdminPanel";
 
 const DEFAULT_CONFIG = {
   configRev: 0,
@@ -62,12 +63,19 @@ const DEFAULT_CONFIG = {
   kycRequiredForWithdraw: false,
   cashHouseEdgePercent: 0,
   allowOnlineBotFill: false,
-  botFillWaitSeconds: 25
+  botFillWaitSeconds: 25,
+  supremeMatchSeconds: 240,
+  latestAppVersion: "6.0.0",
+  forceUpdateEnabled: false,
+  apkDownloadUrl: "https://github.com/bavjihokam/ludo-crown-android/releases/latest",
+  updateReleaseNotes: "Ludo Crown v6.0 Pro: Real Login, Supreme Score Mode, Live Chat, Multi-Match Control, Support Desk & Scheduled Tournaments!",
+  vipCashbackEnabled: true
 };
 
 const TABS = [
   { id: "overview", icon: "📊", label: "Overview" },
   { id: "rmg", icon: "💵", label: "Real Money (RMG)" },
+  { id: "proops", icon: "🎧", label: "Support, Escrow & Cups" },
   { id: "livegame", icon: "🎮", label: "Live Game Control" },
   { id: "liveops", icon: "📢", label: "Live Ops & Flags" },
   { id: "economy", icon: "💰", label: "Economy & Grants" },
@@ -92,6 +100,12 @@ export default function AdminDashboard() {
   const [dbMatches, setDbMatches] = useState([]);
   const [devices, setDevices] = useState([]);
   const [liveMatch, setLiveMatch] = useState(null);
+  const [liveMatches, setLiveMatches] = useState([]);
+  const [selectedRoomCode, setSelectedRoomCode] = useState("");
+  const selectedRoomRef = useRef("");
+  useEffect(() => {
+    selectedRoomRef.current = selectedRoomCode;
+  }, [selectedRoomCode]);
   const [auditLogs, setAuditLogs] = useState([
     { id: "init", time: new Date().toLocaleTimeString(), source: "WEB_ADMIN", action: "CONSOLE_BOOT", details: "Ludo Crown v4.0 Web Super Admin ready" }
   ]);
@@ -112,12 +126,19 @@ export default function AdminDashboard() {
     configRef.current = config;
   }, [config]);
 
-  async function fetchLiveMatchFromMongo() {
+  async function fetchLiveMatchFromMongo(explicitRoom) {
     try {
-      const res = await fetch("/api/match/live", { cache: "no-store" }).then((r) => r.json()).catch(() => null);
+      const targetRoom = explicitRoom !== undefined ? explicitRoom : selectedRoomRef.current;
+      const qs = targetRoom ? `?roomCode=${encodeURIComponent(targetRoom)}` : "";
+      const res = await fetch(`/api/match/live${qs}`, { cache: "no-store" }).then((r) => r.json()).catch(() => null);
       if (res?.ok) {
+        if (Array.isArray(res.liveMatches)) setLiveMatches(res.liveMatches);
         if (res.liveMatch && res.liveMatch.active) {
           setLiveMatch(res.liveMatch);
+          if (!selectedRoomRef.current && res.liveMatch.roomCode) {
+            selectedRoomRef.current = res.liveMatch.roomCode;
+            setSelectedRoomCode(res.liveMatch.roomCode);
+          }
         }
       }
     } catch {}
@@ -348,21 +369,37 @@ export default function AdminDashboard() {
           />
         )}
 
+        {activeTab === "proops" && (
+          <ProOpsAdminPanel
+            onNotify={notify}
+            onPublishCashSync={(pid, msg) => bridgeRef.current?.publishCashWalletPush(pid, msg)}
+            onPublishGrant={(c, d, note, pid, gid) => bridgeRef.current?.publishRemoteGrant(c, d, note, pid, gid)}
+            onRefreshParent={refreshFromMongo}
+          />
+        )}
+
         {activeTab === "livegame" && (
           <LiveBoardDirector
             liveMatch={liveMatch}
-            onRefreshLive={fetchLiveMatchFromMongo}
+            liveMatches={liveMatches}
+            selectedRoomCode={selectedRoomCode}
+            onSelectRoom={(rc) => {
+              selectedRoomRef.current = rc;
+              setSelectedRoomCode(rc);
+              fetchLiveMatchFromMongo(rc);
+            }}
+            onRefreshLive={() => fetchLiveMatchFromMongo()}
             onSendCmd={async (cmd, args) => {
+              const targetRoom = selectedRoomRef.current || liveMatch?.roomCode || "";
               // 1) Instant MQTT push (<100ms when phone is in foreground)
               bridgeRef.current?.publishMatchDirectorCmd(cmd, args);
 
-              // 2) Durable MongoDB persistence (100% guaranteed even if phone switched Chrome <-> App!)
+              // 2) Durable Room-Scoped MongoDB persistence (100% guaranteed for multi-match & same-phone switching!)
               if (cmd === "SET_PLAYER_DICE") {
                 const [sStr, vStr, rStr] = String(args).split(",");
                 const seatIndex = Number(sStr) || 0;
                 const value = Number(vStr) || 0;
                 const repeatLock = rStr === "1";
-                // Optimistic UI update so Admin sees 🔒 instantly!
                 setLiveMatch((cur) => {
                   if (!cur) return cur;
                   const nextMap = { ...(cur.queuedDiceBySeat || {}) };
@@ -380,29 +417,29 @@ export default function AdminDashboard() {
                 fetch("/api/match/live", {
                   method: "PATCH",
                   headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ action: "SET_PLAYER_DICE", seatIndex, value, repeatLock })
+                  body: JSON.stringify({ roomCode: targetRoom, action: "SET_PLAYER_DICE", seatIndex, value, repeatLock })
                 }).catch(() => {});
               } else if (cmd === "CLEAR_ALL_DICE") {
                 setLiveMatch((cur) => (cur ? { ...cur, queuedDiceBySeat: {}, repeatLockSeats: [] } : cur));
                 fetch("/api/match/live", {
                   method: "PATCH",
                   headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ action: "CLEAR_ALL_DICE" })
+                  body: JSON.stringify({ roomCode: targetRoom, action: "CLEAR_ALL_DICE" })
                 }).catch(() => {});
               } else if (cmd !== "REQ_STATE") {
                 fetch("/api/match/live", {
                   method: "PATCH",
                   headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ action: "QUEUE_CMD", cmd, args })
+                  body: JSON.stringify({ roomCode: targetRoom, action: "QUEUE_CMD", cmd, args })
                 }).catch(() => {});
               }
 
               if (cmd !== "REQ_STATE") {
                 setAuditLogs((l) => [
-                  { id: Date.now() + "", time: new Date().toLocaleTimeString(), source: "WEB_ADMIN", action: `LIVE_${cmd}`, details: args },
+                  { id: Date.now() + "", time: new Date().toLocaleTimeString(), source: "WEB_ADMIN", action: `LIVE_${cmd}`, details: `[${targetRoom || "LIVE"}] ${args}` },
                   ...l
                 ].slice(0, 60));
-                notify(`🎯 Saved to MongoDB & Pushed Live: ${cmd} (${args})`);
+                notify(`🎯 Saved to MongoDB (${targetRoom || "LIVE"}) & Pushed: ${cmd} (${args})`);
               }
             }}
           />
@@ -483,6 +520,51 @@ export default function AdminDashboard() {
                 placeholder="Maintenance Lock Message"
                 className="w-full bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-sm text-white"
               />
+            </SectionCard>
+
+            <SectionCard title="🚀 Force App Auto-Update & APK Download Manager">
+              <ToggleRow
+                label="🔒 Force Update Lock (Block versions below Min Required Version)"
+                checked={Boolean(config.forceUpdateEnabled)}
+                onChange={(v) => pushUpdate("FORCE_UPDATE", `forceUpdateEnabled=${v}`, { forceUpdateEnabled: v })}
+              />
+              <ToggleRow
+                label="👑 VIP Rakeback / Cashback Tiers (Silver 2% / Gold 5% / Diamond 10%)"
+                checked={config.vipCashbackEnabled !== false}
+                onChange={(v) => pushUpdate("VIP_CASHBACK", `vipCashbackEnabled=${v}`, { vipCashbackEnabled: v })}
+              />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  value={config.latestAppVersion || "6.0.0"}
+                  onChange={(e) => setConfig({ ...config, latestAppVersion: e.target.value })}
+                  placeholder="Latest Version (e.g. 6.0.0)"
+                  className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs text-white"
+                />
+                <input
+                  value={config.minRequiredVersion || "5.0.0"}
+                  onChange={(e) => setConfig({ ...config, minRequiredVersion: e.target.value })}
+                  placeholder="Min Required Version (e.g. 5.2.0)"
+                  className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs text-white"
+                />
+              </div>
+              <input
+                value={config.apkDownloadUrl || ""}
+                onChange={(e) => setConfig({ ...config, apkDownloadUrl: e.target.value })}
+                placeholder="APK Download URL (GitHub Release / Drive / Direct Link)"
+                className="w-full bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs text-white"
+              />
+              <input
+                value={config.updateReleaseNotes || ""}
+                onChange={(e) => setConfig({ ...config, updateReleaseNotes: e.target.value })}
+                placeholder="Release Notes shown in Update Popup"
+                className="w-full bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs text-white"
+              />
+              <button
+                onClick={() => pushUpdate("PUSH_APP_UPDATE", `v${config.latestAppVersion} (min ${config.minRequiredVersion})`, (c) => c)}
+                className="px-4 py-2 rounded-xl bg-emerald-600 font-black text-xs"
+              >
+                🚀 SAVE & PUSH APP UPDATE CONFIG LIVE
+              </button>
             </SectionCard>
 
             <SectionCard title="🎛️ Feature Flag Kill-Switches">

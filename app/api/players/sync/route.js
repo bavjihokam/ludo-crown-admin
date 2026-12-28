@@ -10,6 +10,20 @@ function makeRefCode(playerId) {
   return "CROWN" + (h % 9000 + 1000);
 }
 
+function makeUserCode(playerId) {
+  let h = 0;
+  for (let i = 0; i < playerId.length; i++) h = (h * 33 + playerId.charCodeAt(i)) >>> 0;
+  return "LC-" + (10000 + (h % 90000));
+}
+
+function getVipTier(wager = 0) {
+  const w = Number(wager) || 0;
+  if (w >= 25000) return { vipTier: "DIAMOND", vipCashbackPct: 10 };
+  if (w >= 5000) return { vipTier: "GOLD", vipCashbackPct: 5 };
+  if (w >= 1000) return { vipTier: "SILVER", vipCashbackPct: 2 };
+  return { vipTier: "BRONZE", vipCashbackPct: 0 };
+}
+
 export async function POST(req) {
   try {
     const p = await req.json();
@@ -31,9 +45,13 @@ export async function POST(req) {
 
     const baseCoins = typeof p.coins === "number" ? p.coins : (existing?.coins ?? 2850);
     const baseDiamonds = typeof p.diamonds === "number" ? p.diamonds : (existing?.diamonds ?? 150);
+    const lifetimeWagerInr = Number(existing?.lifetimeWagerInr || 0);
+    const vip = getVipTier(lifetimeWagerInr);
 
     const doc = {
       playerId,
+      userCode: existing?.userCode || p.userCode || makeUserCode(playerId),
+      deviceId: p.deviceId || existing?.deviceId || "",
       name: p.name || existing?.name || "Player 1",
       linkedEmail: p.linkedEmail || existing?.linkedEmail || "",
       loginProvider: p.loginProvider || existing?.loginProvider || "Guest",
@@ -60,12 +78,16 @@ export async function POST(req) {
       referredBy: existing?.referredBy || "",
       referralCount: Number(existing?.referralCount || 0),
       referralEarningsInr: Number(existing?.referralEarningsInr || 0),
+      lifetimeWagerInr,
+      vipTier: vip.vipTier,
+      vipCashbackPct: vip.vipCashbackPct,
+      lastActiveAt: now,
       updatedAt: now
     };
 
     const updateOps = {
       $set: doc,
-      $setOnInsert: { createdAt: now }
+      $setOnInsert: { createdAt: now, weeklyWins: 0 }
     };
     if (grantIdsToClear.length > 0) {
       updateOps.$pull = { pendingGrants: { grantId: { $in: grantIdsToClear } } };
@@ -73,6 +95,7 @@ export async function POST(req) {
 
     await col.updateOne({ playerId }, updateOps, { upsert: true });
     const saved = await col.findOne({ playerId });
+    if (saved) delete saved.passwordHash;
     return jsonOk({ ok: true, player: saved, claimedGrants });
   } catch (err) {
     return jsonErr(err.message || "Failed to sync player");

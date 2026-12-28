@@ -51,6 +51,26 @@ export async function POST(req) {
       return jsonErr("Please enter a valid 12-digit UPI UTR / Reference number", 400);
     }
 
+    // Anti-Fraud: Duplicate UTR Blocker!
+    if (!isTestTopup) {
+      const normUtr = utrNumber.replace(/\s+/g, "").toUpperCase();
+      const dup = await db.collection("deposit_requests").findOne({
+        utrNumber: { $regex: `^${normUtr}$`, $options: "i" },
+        status: { $in: ["PENDING", "APPROVED"] }
+      });
+      if (dup) {
+        await db.collection("fraud_alerts").insertOne({
+          type: "DUPLICATE_UTR",
+          severity: "HIGH",
+          playerId,
+          playerName,
+          details: `Attempted duplicate UTR "${normUtr}" (already used by ${dup.playerName} in ${dup.reqId})`,
+          createdAt: new Date()
+        });
+        return jsonErr("Duplicate UTR detected! This UPI reference number was already submitted.", 409);
+      }
+    }
+
     const now = new Date();
     const reqId = "DEP" + Date.now() + Math.floor(100 + Math.random() * 899);
     const status = isTestTopup ? "APPROVED" : "PENDING";

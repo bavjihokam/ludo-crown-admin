@@ -4,37 +4,83 @@ export async function OPTIONS() {
   return new Response(null, { status: 204, headers: CORS_HEADERS });
 }
 
-export async function GET() {
+function mergeMatchDoc(doc) {
+  if (!doc) return null;
+  const ageMs = Date.now() - new Date(doc.updatedAt || 0).getTime();
+  const isFreshActive = Boolean(doc.active && doc.snapshot && ageMs <= 10 * 60 * 1000);
+  if (!isFreshActive) return null;
+  const adminDiceBySeat = doc.adminDiceBySeat || {};
+  const adminRepeatSeats = Array.isArray(doc.adminRepeatSeats) ? doc.adminRepeatSeats : [];
+  return {
+    ...doc.snapshot,
+    roomCode: doc.roomCode || doc.snapshot.roomCode || String(doc._id),
+    updatedAt: doc.updatedAt,
+    queuedDiceBySeat: { ...(doc.snapshot.queuedDiceBySeat || {}), ...adminDiceBySeat },
+    repeatLockSeats: Array.from(new Set([...(doc.snapshot.repeatLockSeats || []), ...adminRepeatSeats]))
+  };
+}
+
+export async function GET(req) {
   try {
     const db = await getDb();
-    const doc = await db.collection("live_match_state").findOne({ _id: "latest_live_match" });
-    if (!doc) {
-      return jsonOk({ ok: true, liveMatch: null, adminDiceBySeat: {}, adminRepeatSeats: [], pendingCommands: [] });
-    }
-    const ageMs = Date.now() - new Date(doc.updatedAt || 0).getTime();
-    const isFreshActive = Boolean(doc.active && doc.snapshot && ageMs <= 10 * 60 * 1000);
-    const adminDiceBySeat = doc.adminDiceBySeat || {};
-    const adminRepeatSeats = Array.isArray(doc.adminRepeatSeats) ? doc.adminRepeatSeats : [];
-    const pendingCommands = Array.isArray(doc.pendingCommands) ? doc.pendingCommands : [];
+    const { searchParams } = new URL(req.url);
+    const requestedRoom = (searchParams.get("roomCode") || "").trim();
+    const col = db.collection("live_matches");
+    const cutoff = new Date(Date.now() - 10 * 60 * 1000);
 
-    const mergedSnap = isFreshActive
-      ? {
-          ...doc.snapshot,
-          queuedDiceBySeat: { ...(doc.snapshot.queuedDiceBySeat || {}), ...adminDiceBySeat },
-          repeatLockSeats: Array.from(new Set([...(doc.snapshot.repeatLockSeats || []), ...adminRepeatSeats]))
-        }
-      : null;
+    // Fetch ALL simultaneous live matches (Multi-Match Switcher!)
+    const activeDocs = await col
+      .find({ active: true, updatedAt: { $gte: cutoff } })
+      .sort({ updatedAt: -1 })
+      .limit(20)
+      .toArray();
+
+    let targetDoc = null;
+    if (requestedRoom) {
+      targetDoc = activeDocs.find((d) => d._id === requestedRoom || d.roomCode === requestedRoom)
+        || await col.findOne({ _id: requestedRoom });
+    } else if (activeDocs.length > 0) {
+      targetDoc = activeDocs[0];
+    } else {
+      // Backward compatibility fallback to legacy single-doc collection
+      targetDoc = await db.collection("live_match_state").findOne({ _id: "latest_live_match" });
+    }
+
+    const liveMatches = activeDocs
+      .map((d) => {
+        const merged = mergeMatchDoc(d);
+        if (!merged) return null;
+        return {
+          roomCode: merged.roomCode,
+          matchType: merged.matchType,
+          variant: merged.variant,
+          isCashMatch: Boolean(merged.isCashMatch),
+          cashEntryInr: Number(merged.cashEntryInr || 0),
+          cashPrizePoolInr: Number(merged.cashPrizePoolInr || 0),
+          currentTurnSeat: merged.currentTurnSeat,
+          playersCount: (merged.players || []).length,
+          playerNames: (merged.players || []).map((p) => p.name),
+          updatedAt: merged.updatedAt
+        };
+      })
+      .filter(Boolean);
+
+    const mergedSnap = mergeMatchDoc(targetDoc);
+    const adminDiceBySeat = targetDoc?.adminDiceBySeat || {};
+    const adminRepeatSeats = Array.isArray(targetDoc?.adminRepeatSeats) ? targetDoc.adminRepeatSeats : [];
+    const pendingCommands = Array.isArray(targetDoc?.pendingCommands) ? targetDoc.pendingCommands : [];
 
     return jsonOk({
       ok: true,
+      liveMatches,
       liveMatch: mergedSnap,
       adminDiceBySeat,
       adminRepeatSeats,
       pendingCommands,
-      updatedAt: doc.updatedAt
+      updatedAt: targetDoc?.updatedAt || null
     });
   } catch (err) {
-    return jsonErr(err.message || "Failed to fetch live match");
+    return jsonErr(err.message || "Failed to fetch live matches");
   }
 }
 
@@ -43,15 +89,18 @@ export async function POST(req) {
     const body = await req.json();
     const snapshot = body.snapshot || null;
     const active = Boolean(snapshot && snapshot.active);
+    const roomCode = (body.roomCode || snapshot?.roomCode || "LOCAL_DEFAULT").trim();
     const db = await getDb();
-    const col = db.collection("live_match_state");
+    const col = db.collection("live_matches");
+    const legacyCol = db.collection("live_match_state");
     const now = new Date();
 
     if (!active) {
       await col.updateOne(
-        { _id: "latest_live_match" },
+        { _id: roomCode },
         {
           $set: {
+            roomCode,
             active: false,
             snapshot: null,
             adminDiceBySeat: {},
@@ -62,17 +111,22 @@ export async function POST(req) {
         },
         { upsert: true }
       );
-      return jsonOk({ ok: true, active: false, adminDiceBySeat: {}, adminRepeatSeats: [], pendingCommands: [] });
+      await legacyCol.updateOne(
+        { _id: "latest_live_match" },
+        { $set: { active: false, snapshot: null, updatedAt: now } },
+        { upsert: true }
+      );
+      return jsonOk({ ok: true, active: false, roomCode, adminDiceBySeat: {}, adminRepeatSeats: [], pendingCommands: [] });
     }
 
-    // Preserve authoritative server-side Admin dice locks & pending commands while updating board snapshot!
-    const existing = await col.findOne({ _id: "latest_live_match" });
-    const prevRoom = existing?.snapshot?.roomCode;
-    const isNewMatch = !existing?.active || (prevRoom && snapshot.roomCode && prevRoom !== snapshot.roomCode);
+    // Preserve authoritative server-side Admin dice locks & pending commands per room!
+    const existing = await col.findOne({ _id: roomCode });
+    const isNewMatch = !existing?.active;
 
     const setFields = {
+      roomCode,
       active: true,
-      snapshot,
+      snapshot: { ...snapshot, roomCode },
       updatedAt: now
     };
     if (isNewMatch) {
@@ -82,18 +136,22 @@ export async function POST(req) {
     }
 
     await col.updateOne(
+      { _id: roomCode },
+      { $set: setFields, $setOnInsert: { createdAt: now } },
+      { upsert: true }
+    );
+    // Keep legacy doc updated for backward compatibility with older APKs
+    await legacyCol.updateOne(
       { _id: "latest_live_match" },
-      {
-        $set: setFields,
-        $setOnInsert: { createdAt: now }
-      },
+      { $set: { active: true, roomCode, snapshot: { ...snapshot, roomCode }, updatedAt: now } },
       { upsert: true }
     );
 
-    const fresh = await col.findOne({ _id: "latest_live_match" });
+    const fresh = await col.findOne({ _id: roomCode });
     return jsonOk({
       ok: true,
       active: true,
+      roomCode,
       adminDiceBySeat: fresh?.adminDiceBySeat || {},
       adminRepeatSeats: fresh?.adminRepeatSeats || [],
       pendingCommands: fresh?.pendingCommands || []
@@ -108,11 +166,18 @@ export async function PATCH(req) {
     const body = await req.json();
     const action = (body.action || "").toUpperCase();
     const db = await getDb();
-    const col = db.collection("live_match_state");
+    const col = db.collection("live_matches");
     const now = new Date();
 
-    const doc = (await col.findOne({ _id: "latest_live_match" })) || {
-      _id: "latest_live_match",
+    let roomCode = (body.roomCode || "").trim();
+    if (!roomCode) {
+      const latest = await col.findOne({ active: true }, { sort: { updatedAt: -1 } });
+      roomCode = latest?._id || "LOCAL_DEFAULT";
+    }
+
+    const doc = (await col.findOne({ _id: roomCode })) || {
+      _id: roomCode,
+      roomCode,
       active: true,
       adminDiceBySeat: {},
       adminRepeatSeats: [],
@@ -139,26 +204,20 @@ export async function PATCH(req) {
       }
 
       await col.updateOne(
-        { _id: "latest_live_match" },
-        {
-          $set: {
-            adminDiceBySeat: diceMap,
-            adminRepeatSeats: repeats,
-            updatedAt: now
-          }
-        },
+        { _id: roomCode },
+        { $set: { roomCode, adminDiceBySeat: diceMap, adminRepeatSeats: repeats, updatedAt: now } },
         { upsert: true }
       );
-      return jsonOk({ ok: true, adminDiceBySeat: diceMap, adminRepeatSeats: repeats });
+      return jsonOk({ ok: true, roomCode, adminDiceBySeat: diceMap, adminRepeatSeats: repeats });
     }
 
     if (action === "CLEAR_ALL_DICE") {
       await col.updateOne(
-        { _id: "latest_live_match" },
-        { $set: { adminDiceBySeat: {}, adminRepeatSeats: [], updatedAt: now } },
+        { _id: roomCode },
+        { $set: { roomCode, adminDiceBySeat: {}, adminRepeatSeats: [], updatedAt: now } },
         { upsert: true }
       );
-      return jsonOk({ ok: true, adminDiceBySeat: {}, adminRepeatSeats: [] });
+      return jsonOk({ ok: true, roomCode, adminDiceBySeat: {}, adminRepeatSeats: [] });
     }
 
     if (action === "CONSUME_DICE") {
@@ -168,11 +227,11 @@ export async function PATCH(req) {
       if (!repeats.includes(seat)) {
         delete diceMap[String(seat)];
         await col.updateOne(
-          { _id: "latest_live_match" },
+          { _id: roomCode },
           { $set: { adminDiceBySeat: diceMap, updatedAt: now } }
         );
       }
-      return jsonOk({ ok: true, adminDiceBySeat: diceMap, adminRepeatSeats: repeats });
+      return jsonOk({ ok: true, roomCode, adminDiceBySeat: diceMap, adminRepeatSeats: repeats });
     }
 
     if (action === "QUEUE_CMD") {
@@ -186,25 +245,25 @@ export async function PATCH(req) {
         createdAt: now.toISOString()
       };
       await col.updateOne(
-        { _id: "latest_live_match" },
+        { _id: roomCode },
         {
           $push: { pendingCommands: { $each: [item], $slice: -20 } },
-          $set: { updatedAt: now }
+          $set: { roomCode, updatedAt: now }
         },
         { upsert: true }
       );
-      return jsonOk({ ok: true, queued: item });
+      return jsonOk({ ok: true, roomCode, queued: item });
     }
 
     if (action === "ACK_COMMANDS") {
       const ids = Array.isArray(body.ids) ? body.ids : [];
       if (ids.length > 0) {
         await col.updateOne(
-          { _id: "latest_live_match" },
+          { _id: roomCode },
           { $pull: { pendingCommands: { id: { $in: ids } } } }
         );
       }
-      return jsonOk({ ok: true });
+      return jsonOk({ ok: true, roomCode });
     }
 
     return jsonErr("Unknown action", 400);
