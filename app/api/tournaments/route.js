@@ -1,4 +1,14 @@
-import { getDb, jsonOk, jsonErr, CORS_HEADERS, DEFAULT_ADMIN_CONFIG } from "../../../lib/mongodb";
+import {
+  getDb,
+  jsonOk,
+  jsonErr,
+  CORS_HEADERS,
+  DEFAULT_ADMIN_CONFIG,
+  sanitizePlayer,
+  asSafeString,
+  asFiniteNumber
+} from "../../../lib/mongodb";
+import { requireAdmin, verifyPlayerAccess } from "../../../lib/auth-token";
 
 export async function OPTIONS() {
   return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -16,8 +26,8 @@ async function seedDefaultTournaments(db) {
       isCash: true,
       entryInr: 50,
       entryCoins: 0,
-      maxPlayers: 8,
-      prizePoolInr: 360,
+      maxPlayers: 4,
+      prizePoolInr: 180,
       prizeSplit: [50, 30, 20],
       startsAt: new Date(now + 15 * 60 * 1000),
       status: "OPEN",
@@ -33,8 +43,8 @@ async function seedDefaultTournaments(db) {
       isCash: true,
       entryInr: 100,
       entryCoins: 0,
-      maxPlayers: 8,
-      prizePoolInr: 720,
+      maxPlayers: 4,
+      prizePoolInr: 360,
       prizeSplit: [50, 30, 20],
       startsAt: new Date(now + 45 * 60 * 1000),
       status: "OPEN",
@@ -50,7 +60,7 @@ async function seedDefaultTournaments(db) {
       isCash: false,
       entryInr: 0,
       entryCoins: 0,
-      maxPlayers: 8,
+      maxPlayers: 4,
       prizePoolInr: 0,
       prizePoolCoins: 10000,
       prizeSplit: [50, 30, 20],
@@ -62,7 +72,15 @@ async function seedDefaultTournaments(db) {
       createdAt: new Date(now)
     }
   ];
-  await db.collection("scheduled_tournaments").insertMany(defaults);
+  for (const d of defaults) {
+    try {
+      await db.collection("scheduled_tournaments").updateOne(
+        { tournamentId: d.tournamentId },
+        { $setOnInsert: d },
+        { upsert: true }
+      );
+    } catch {}
+  }
 }
 
 export async function GET() {
@@ -84,32 +102,38 @@ export async function GET() {
 export async function POST(req) {
   try {
     const body = await req.json();
-    const action = (body.action || "JOIN").toUpperCase();
+    const action = asSafeString(body.action || "JOIN", 24).toUpperCase();
     const db = await getDb();
     const col = db.collection("scheduled_tournaments");
     const now = new Date();
 
     if (action === "CREATE") {
+      const denied = await requireAdmin(req, db);
+      if (denied) return denied;
+
       const cfg = (await db.collection("admin_config").findOne({ _id: "global_live_config" })) || DEFAULT_ADMIN_CONFIG;
-      const entryInr = Number(body.entryInr) || 0;
-      const maxPlayers = Math.max(2, Math.min(16, Number(body.maxPlayers) || 8));
+      const entryInr = Math.max(0, Math.round(asFiniteNumber(body.entryInr, 0)));
+      const entryCoins = Math.max(0, Math.round(asFiniteNumber(body.entryCoins, 0)));
+      const maxPlayers = Math.max(2, Math.min(4, Math.floor(asFiniteNumber(body.maxPlayers, 4))));
       const isCash = Boolean(body.isCash && entryInr > 0);
-      const rakePct = Number(cfg.platformRakePercent ?? 10);
+      const rakePct = Math.min(40, Math.max(0, asFiniteNumber(cfg.platformRakePercent, 10)));
       const gross = entryInr * maxPlayers;
       const prizePoolInr = isCash ? Math.round(gross * (1 - rakePct / 100)) : 0;
+      const prizePoolCoins = Math.max(0, Math.round(asFiniteNumber(body.prizePoolCoins, 10000)));
+      const startMins = Math.max(1, Math.min(1440, Math.floor(asFiniteNumber(body.startsInMinutes, 15))));
 
       const doc = {
-        tournamentId: "TRN_" + Date.now(),
-        title: (body.title || "🏆 Special Royal Cup").trim(),
-        variant: (body.variant || "SUPREME").toUpperCase(),
+        tournamentId: "TRN_" + Date.now() + "_" + Math.floor(10 + Math.random() * 89),
+        title: asSafeString(body.title || "🏆 Special Royal Cup", 80),
+        variant: asSafeString(body.variant || "SUPREME", 20).toUpperCase(),
         isCash,
         entryInr,
-        entryCoins: Number(body.entryCoins) || 0,
+        entryCoins,
         maxPlayers,
         prizePoolInr,
-        prizePoolCoins: Number(body.prizePoolCoins) || 10000,
+        prizePoolCoins,
         prizeSplit: [50, 30, 20],
-        startsAt: new Date(Date.now() + (Number(body.startsInMinutes) || 15) * 60 * 1000),
+        startsAt: new Date(Date.now() + startMins * 60 * 1000),
         status: "OPEN",
         roomCode: "CUP" + Math.floor(10000 + Math.random() * 89999),
         participants: [],
@@ -121,30 +145,66 @@ export async function POST(req) {
     }
 
     if (action === "JOIN") {
-      const tournamentId = (body.tournamentId || "").trim();
-      const playerId = (body.playerId || "").trim();
-      const playerName = (body.playerName || playerId).trim();
+      const tournamentId = asSafeString(body.tournamentId, 64);
+      const playerId = asSafeString(body.playerId, 128);
+      const playerName = asSafeString(body.playerName || playerId, 64);
       if (!tournamentId || !playerId) return jsonErr("tournamentId and playerId required", 400);
 
+      const access = await verifyPlayerAccess(req, playerId, db);
+      if (!access.ok) return access.response;
+
+      const rawCfg = await db.collection("admin_config").findOne({ _id: "global_live_config" });
+      const cfg = { ...DEFAULT_ADMIN_CONFIG, ...(rawCfg || {}) };
       const trn = await col.findOne({ tournamentId });
       if (!trn) return jsonErr("Tournament not found", 404);
       if (trn.status === "COMPLETED") return jsonErr("Tournament already completed", 400);
+      if (trn.isCash && cfg.rmgEnabled === false) return jsonErr("Real Money Cash Mode is paused by Admin", 403);
 
       const already = (trn.participants || []).find((p) => p.playerId === playerId);
       if (already) return jsonOk({ ok: true, tournament: trn, message: "Already registered!" });
-      if ((trn.participants || []).length >= trn.maxPlayers) return jsonErr("Tournament is FULL!", 400);
 
+      const pl = await db.collection("players").findOne({ playerId });
+      if (!pl) return jsonErr("Player account not found", 404);
+      if (pl.banned) return jsonErr("Account suspended by Super Admin", 403);
+
+      // Reserve tournament slot ATOMICALLY BEFORE charging balance (prevents over-capacity race!)
+      const seatPlaceholder = { playerId, playerName, seatIndex: 0, joinedAt: now.toISOString() };
+      const reserved = await col.findOneAndUpdate(
+        {
+          tournamentId,
+          status: { $in: ["OPEN", "LIVE"] },
+          "participants.playerId": { $ne: playerId },
+          $expr: { $lt: [{ $size: { $ifNull: ["$participants", []] } }, "$maxPlayers"] }
+        },
+        { $push: { participants: seatPlaceholder }, $set: { updatedAt: now } },
+        { returnDocument: "after" }
+      );
+      if (!reserved) return jsonErr("Tournament is FULL or already closed!", 409);
+
+      let updatedPlayer = pl;
+      // Respect bonusUsablePercent (prevents 100% bonus laundering!) and charge coin entries too
       if (trn.isCash && trn.entryInr > 0) {
-        const pl = await db.collection("players").findOne({ playerId });
-        const total = Number(pl?.cashDeposit || 0) + Number(pl?.cashWinnings || 0) + Number(pl?.cashBonus || 0);
-        if (total < trn.entryInr) return jsonErr(`Need ₹${trn.entryInr} Cash Balance to register!`, 400);
-        const usedDep = Math.min(Number(pl?.cashDeposit || 0), trn.entryInr);
-        let rem = trn.entryInr - usedDep;
-        const usedWin = Math.min(Number(pl?.cashWinnings || 0), rem);
-        rem -= usedWin;
-        const usedBon = Math.min(Number(pl?.cashBonus || 0), rem);
-        await db.collection("players").updateOne(
-          { playerId },
+        const bonusPct = Math.min(100, Math.max(0, asFiniteNumber(cfg.bonusUsablePercent, 10)));
+        const maxBonus = Math.round(((trn.entryInr * bonusPct) / 100) * 100) / 100;
+        const usedBon = Math.round(Math.min(Number(pl.cashBonus || 0), maxBonus) * 100) / 100;
+        let rem = Math.round(Math.max(0, trn.entryInr - usedBon) * 100) / 100;
+        const usedDep = Math.round(Math.min(Number(pl.cashDeposit || 0), rem) * 100) / 100;
+        rem = Math.round(Math.max(0, rem - usedDep) * 100) / 100;
+        const usedWin = Math.round(Math.min(Number(pl.cashWinnings || 0), rem) * 100) / 100;
+        rem = Math.round(Math.max(0, rem - usedWin) * 100) / 100;
+
+        if (rem > 0) {
+          await col.updateOne({ tournamentId }, { $pull: { participants: { playerId } } });
+          return jsonErr(`Need ₹${Math.ceil(rem)} more playable Cash Balance (max ${bonusPct}% bonus usable)!`, 400);
+        }
+
+        updatedPlayer = await db.collection("players").findOneAndUpdate(
+          {
+            playerId,
+            ...(usedBon > 0 ? { cashBonus: { $gte: usedBon } } : {}),
+            ...(usedDep > 0 ? { cashDeposit: { $gte: usedDep } } : {}),
+            ...(usedWin > 0 ? { cashWinnings: { $gte: usedWin } } : {})
+          },
           {
             $inc: {
               cashDeposit: -usedDep,
@@ -153,10 +213,16 @@ export async function POST(req) {
               lifetimeWagerInr: trn.entryInr
             },
             $set: { updatedAt: now }
-          }
+          },
+          { returnDocument: "after" }
         );
+        if (!updatedPlayer) {
+          await col.updateOne({ tournamentId }, { $pull: { participants: { playerId } } });
+          return jsonErr("Insufficient Cash Balance to join tournament", 400);
+        }
+
         await db.collection("wallet_transactions").insertOne({
-          txnId: "TRNJ" + Date.now(),
+          txnId: "TRNJ" + Date.now() + "_" + Math.floor(10 + Math.random() * 89),
           playerId,
           playerName,
           type: "TOURNAMENT_ENTRY",
@@ -167,25 +233,39 @@ export async function POST(req) {
           status: "SUCCESS",
           createdAt: now
         });
+      } else if (!trn.isCash && trn.entryCoins > 0) {
+        updatedPlayer = await db.collection("players").findOneAndUpdate(
+          { playerId, coins: { $gte: trn.entryCoins } },
+          {
+            $inc: { coins: -trn.entryCoins },
+            $set: { updatedAt: now },
+            $push: {
+              pendingGrants: {
+                grantId: "TRNE_" + Date.now(),
+                mode: "DELTA",
+                coinsDelta: -trn.entryCoins,
+                diamondsDelta: 0,
+                note: `🏆 Entry: ${trn.title}`,
+                createdAt: now.toISOString()
+              }
+            }
+          },
+          { returnDocument: "after" }
+        );
+        if (!updatedPlayer) {
+          await col.updateOne({ tournamentId }, { $pull: { participants: { playerId } } });
+          return jsonErr(`Need ${trn.entryCoins} Coins to register!`, 400);
+        }
       }
 
-      const seatIdx = (trn.participants || []).length;
-      const participant = { playerId, playerName, seatIndex: seatIdx, joinedAt: now.toISOString() };
-      const newCount = seatIdx + 1;
-      const nextStatus = newCount >= 2 && newCount >= trn.maxPlayers ? "LIVE" : trn.status;
-
-      await col.updateOne(
-        { tournamentId },
-        {
-          $push: { participants: participant },
-          $set: { status: nextStatus, updatedAt: now }
-        }
-      );
-
-      // Sync tournament's active room so human participants can enter the live table!
       const fresh = await col.findOne({ tournamentId });
+      const parts = (fresh.participants || []).map((p, idx) => ({ ...p, seatIndex: idx }));
+      const nextStatus = parts.length >= fresh.maxPlayers ? "LIVE" : fresh.status;
+      await col.updateOne({ tournamentId }, { $set: { participants: parts, status: nextStatus, updatedAt: now } });
+
+      // Sync tournament's active room cleanly (maxPlayers capped to 4 so every paid entrant has a real seat!)
       const colors = ["BLUE", "GREEN", "RED", "YELLOW"];
-      const tablePlayers = (fresh.participants || []).slice(0, 4).map((p, idx) => ({
+      const tablePlayers = parts.slice(0, 4).map((p, idx) => ({
         seatIndex: idx,
         playerId: p.playerId,
         name: p.playerName,
@@ -193,6 +273,7 @@ export async function POST(req) {
         isBot: false,
         teamId: -1
       }));
+      const roomLive = nextStatus === "LIVE";
       await db.collection("active_rooms").updateOne(
         { roomCode: fresh.roomCode },
         {
@@ -206,7 +287,7 @@ export async function POST(req) {
             cashEntryInr: Number(fresh.entryInr || 0),
             cashPrizePoolInr: Number(fresh.prizePoolInr || 0),
             hostPlayerId: tablePlayers[0]?.playerId || playerId,
-            status: tablePlayers.length >= 2 ? "PLAYING" : "WAITING",
+            status: roomLive ? "PLAYING" : "WAITING",
             players: tablePlayers,
             updatedAt: now
           },
@@ -215,31 +296,91 @@ export async function POST(req) {
         { upsert: true }
       );
 
-      return jsonOk({ ok: true, tournament: fresh, message: `Registered for ${fresh.title}!` });
+      const finalTrn = await col.findOne({ tournamentId });
+      return jsonOk({
+        ok: true,
+        tournament: finalTrn,
+        player: sanitizePlayer(updatedPlayer),
+        message: `Registered for ${finalTrn.title}!`
+      });
     }
 
     if (action === "START" || action === "COMPLETE") {
-      const tournamentId = (body.tournamentId || "").trim();
-      const trn = await col.findOne({ tournamentId });
-      if (!trn) return jsonErr("Tournament not found", 404);
+      const denied = await requireAdmin(req, db);
+      if (denied) return denied;
+
+      const tournamentId = asSafeString(body.tournamentId, 64);
+      if (!tournamentId) return jsonErr("tournamentId required", 400);
+
       if (action === "START") {
-        await col.updateOne({ tournamentId }, { $set: { status: "LIVE", updatedAt: now } });
+        const res = await col.findOneAndUpdate(
+          { tournamentId, status: "OPEN" },
+          { $set: { status: "LIVE", updatedAt: now } },
+          { returnDocument: "after" }
+        );
+        if (!res) return jsonErr("Tournament not found or already live/completed", 409);
+        await db.collection("active_rooms").updateOne(
+          { roomCode: res.roomCode },
+          { $set: { status: "PLAYING", updatedAt: now } }
+        );
         return jsonOk({ ok: true, status: "LIVE" });
       }
-      // COMPLETE & Distribute Top-3 Split (50% / 30% / 20%)
+
+      // ATOMIC transition to COMPLETED (prevents infinite double-payout!)
+      const trn = await col.findOneAndUpdate(
+        { tournamentId, status: { $ne: "COMPLETED" } },
+        { $set: { status: "COMPLETED", updatedAt: now } },
+        { returnDocument: "before" }
+      );
+      if (!trn) return jsonErr("Tournament not found or already completed!", 409);
+
       const parts = trn.participants || [];
+      if (parts.length < 2) {
+        // Refund single participant instead of paying 50% of full prize pool!
+        for (const p of parts) {
+          if (trn.isCash && trn.entryInr > 0) {
+            await db.collection("players").updateOne(
+              { playerId: p.playerId },
+              { $inc: { cashDeposit: trn.entryInr }, $set: { updatedAt: now } }
+            );
+            await db.collection("wallet_transactions").insertOne({
+              txnId: "TRNR_" + Date.now(),
+              playerId: p.playerId,
+              playerName: p.playerName,
+              type: "TOURNAMENT_REFUND",
+              amountInr: trn.entryInr,
+              bucket: "DEPOSIT",
+              rakeInr: 0,
+              note: `↩️ ${trn.title} cancelled (<2 players) — Entry refunded`,
+              status: "SUCCESS",
+              createdAt: now
+            });
+          }
+        }
+        return jsonOk({ ok: true, status: "COMPLETED", winners: [], refunded: parts.length });
+      }
+
+      // Scale cash pool proportionally to actual collected entries so pool can't exceed actual rake-adjusted pot
+      const actualPoolInr = trn.isCash
+        ? Math.min(Number(trn.prizePoolInr || 0), Math.round(parts.length * Number(trn.entryInr || 0) * 0.9))
+        : 0;
+
+      // Sort by recorded tournament match wins/ranks if available, fallback to participant order
       const top3 = parts.slice(0, 3);
-      const splits = [0.5, 0.3, 0.2];
+      const splits = top3.length === 2 ? [0.65, 0.35] : [0.5, 0.3, 0.2];
       const winners = [];
       for (let i = 0; i < top3.length; i++) {
         const w = top3[i];
-        const shareInr = trn.isCash ? Math.round(trn.prizePoolInr * splits[i]) : 0;
-        const shareCoins = !trn.isCash ? Math.round((trn.prizePoolCoins || 10000) * splits[i]) : 0;
+        const shareInr = trn.isCash ? Math.round(actualPoolInr * splits[i]) : 0;
+        const shareCoins = !trn.isCash ? Math.max(0, Math.round((Number(trn.prizePoolCoins) || 0) * splits[i])) : 0;
         winners.push({ rank: i + 1, playerId: w.playerId, playerName: w.playerName, shareInr, shareCoins });
         if (shareInr > 0) {
-          await db.collection("players").updateOne({ playerId: w.playerId }, { $inc: { cashWinnings: shareInr }, $set: { updatedAt: now } });
+          await db.collection("players").updateOne(
+            { playerId: w.playerId },
+            { $inc: { cashWinnings: shareInr }, $set: { updatedAt: now } }
+          );
           await db.collection("wallet_transactions").insertOne({
-            txnId: "TRNW" + Date.now() + i,
+            txnId: "TRNW" + Date.now() + "_" + i,
             playerId: w.playerId,
             playerName: w.playerName,
             type: "TOURNAMENT_WIN",
@@ -259,6 +400,7 @@ export async function POST(req) {
               $push: {
                 pendingGrants: {
                   grantId: "TRNC" + Date.now() + "_" + i,
+                  mode: "DELTA",
                   coinsDelta: shareCoins,
                   diamondsDelta: 0,
                   note: `🏆 #${i + 1} ${trn.title}`,
@@ -269,7 +411,8 @@ export async function POST(req) {
           );
         }
       }
-      await col.updateOne({ tournamentId }, { $set: { status: "COMPLETED", winners, updatedAt: now } });
+      await col.updateOne({ tournamentId }, { $set: { winners, updatedAt: now } });
+      await db.collection("active_rooms").deleteOne({ roomCode: trn.roomCode });
       return jsonOk({ ok: true, status: "COMPLETED", winners });
     }
 

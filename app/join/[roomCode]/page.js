@@ -4,19 +4,36 @@ export const dynamic = "force-dynamic";
 
 export default async function JoinRoomPage({ params }) {
   const { roomCode: rawCode } = await params;
-  const roomCode = decodeURIComponent(rawCode || "").trim().toUpperCase();
+  let decoded = "";
+  try {
+    decoded = decodeURIComponent(rawCode || "");
+  } catch {
+    decoded = String(rawCode || "");
+  }
+  const roomCode = decoded.replace(/[^A-Za-z0-9_-]/g, "").trim().toUpperCase().slice(0, 24);
 
   let room = null;
   let apkUrl = "https://github.com/bavjihokam/ludo-crown-android/releases/latest";
   try {
     const db = await getDb();
-    room = await db.collection("active_rooms").findOne({ roomCode });
+    const cutoff = new Date(Date.now() - 15 * 60 * 1000);
+    if (roomCode) {
+      room = await db.collection("active_rooms").findOne({
+        roomCode,
+        status: { $in: ["WAITING", "PLAYING"] },
+        updatedAt: { $gte: cutoff }
+      });
+    }
     const cfg = await db.collection("admin_config").findOne({ _id: "global_live_config" });
-    if (cfg?.apkDownloadUrl) apkUrl = cfg.apkDownloadUrl;
+    if (typeof cfg?.apkDownloadUrl === "string" && /^https:\/\//i.test(cfg.apkDownloadUrl.trim())) {
+      apkUrl = cfg.apkDownloadUrl.trim();
+    }
   } catch {}
 
-  const deepLink = `ludocrown://join/${roomCode}`;
-  const androidIntent = `intent://join/${roomCode}#Intent;scheme=ludocrown;package=com.ludocrown.app;end`;
+  const encodedRoom = encodeURIComponent(roomCode);
+  const deepLink = `ludocrown://join/${encodedRoom}`;
+  const fallbackEncoded = encodeURIComponent(apkUrl);
+  const androidIntent = `intent://join/${encodedRoom}#Intent;scheme=ludocrown;package=com.ludocrown.app;S.browser_fallback_url=${fallbackEncoded};end`;
 
   return (
     <main className="min-h-screen flex items-center justify-center p-4 bg-[#06163B] text-white">
@@ -25,7 +42,7 @@ export default async function JoinRoomPage({ params }) {
           👑 LUDO CROWN — LIVE ROOM INVITE
         </div>
         <h1 className="text-2xl font-black text-[#F7C631] tracking-wider">
-          ROOM CODE: {roomCode}
+          ROOM CODE: {roomCode || "INVALID"}
         </h1>
         {room ? (
           <div className="rounded-2xl bg-[#071333] border border-blue-800 p-4 space-y-1.5 text-sm">
@@ -43,27 +60,33 @@ export default async function JoinRoomPage({ params }) {
           </div>
         ) : (
           <p className="text-xs text-blue-200">
-            Tap below to open Ludo Crown and join Room <span className="font-black text-[#F7C631]">{roomCode}</span> immediately!
+            {roomCode
+              ? `Room ${roomCode} is either waiting to open or has already finished. Tap below to launch Ludo Crown!`
+              : "Invalid room invite link."}
           </p>
         )}
 
-        <a
-          href={deepLink}
-          className="block w-full py-3.5 rounded-full bg-gradient-to-b from-green-500 to-green-700 border-2 border-green-200 font-black text-white text-base shadow-lg"
-        >
-          🚀 OPEN IN LUDO CROWN APP
-        </a>
+        {roomCode && (
+          <>
+            <a
+              href={deepLink}
+              className="block w-full py-3.5 rounded-full bg-gradient-to-b from-green-500 to-green-700 border-2 border-green-200 font-black text-white text-base shadow-lg"
+            >
+              🚀 OPEN IN LUDO CROWN APP
+            </a>
 
-        <a
-          href={androidIntent}
-          className="block w-full py-2.5 rounded-full bg-blue-700 border border-[#F7C631] font-black text-white text-xs"
-        >
-          📱 Direct Android Deep-Link Launch
-        </a>
+            <a
+              href={androidIntent}
+              className="block w-full py-2.5 rounded-full bg-blue-700 border border-[#F7C631] font-black text-white text-xs"
+            >
+              📱 Direct Android Launch (Auto-APK Fallback)
+            </a>
+          </>
+        )}
 
         <div className="pt-2 border-t border-blue-900 space-y-1">
           <p className="text-[11px] text-blue-300">Don&apos;t have Ludo Crown installed yet?</p>
-          <a href={apkUrl} className="inline-block text-xs font-black text-[#F7C631] underline">
+          <a href={apkUrl} rel="noopener noreferrer" className="inline-block text-xs font-black text-[#F7C631] underline">
             ⬇️ Download Latest Ludo Crown APK
           </a>
         </div>

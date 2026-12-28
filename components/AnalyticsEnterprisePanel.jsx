@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { adminFetchJson, getAdminToken } from "../lib/admin-fetch";
 
 export default function AnalyticsEnterprisePanel({ config, dbPlayers, onPushConfig, onNotify, onPublishCashSync, onRefreshParent }) {
   const [analytics, setAnalytics] = useState({ totals: {}, series: [], topSpenders: [] });
@@ -8,13 +9,12 @@ export default function AnalyticsEnterprisePanel({ config, dbPlayers, onPushConf
   const [agents, setAgents] = useState([]);
   const [lifafas, setLifafas] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [busyKey, setBusyKey] = useState("");
 
-  // Drop Lifafa form
   const [lfAmount, setLfAmount] = useState("100");
   const [lfType, setLfType] = useState("CASH_BONUS");
   const [lfMax, setLfMax] = useState("5");
   const [lfNote, setLfNote] = useState("🧧 Royal Surprise Cash Drop!");
-  // Issue Scratch Card form
   const [scrTarget, setScrTarget] = useState("");
   const [scrAmt, setScrAmt] = useState("25");
   const [scrType, setScrType] = useState("CASH_BONUS");
@@ -23,10 +23,10 @@ export default function AnalyticsEnterprisePanel({ config, dbPlayers, onPushConf
     setLoading(true);
     try {
       const [aRes, cRes, afRes, rwRes] = await Promise.all([
-        fetch("/api/admin/analytics", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
-        fetch("/api/clubs", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
-        fetch("/api/affiliate", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
-        fetch("/api/rewards", { cache: "no-store" }).then((r) => r.json()).catch(() => null)
+        adminFetchJson("/api/admin/analytics"),
+        adminFetchJson("/api/clubs"),
+        adminFetchJson("/api/affiliate"),
+        adminFetchJson("/api/rewards")
       ]);
       if (aRes?.ok) setAnalytics(aRes);
       if (cRes?.ok) setClubs(cRes.clubs || []);
@@ -45,72 +45,145 @@ export default function AnalyticsEnterprisePanel({ config, dbPlayers, onPushConf
     if (!scrTarget && dbPlayers?.length) setScrTarget(dbPlayers[0].playerId);
   }, [dbPlayers, scrTarget]);
 
+  async function handleDownloadCsv(kind) {
+    setBusyKey(`CSV_${kind}`);
+    try {
+      const token = getAdminToken();
+      const res = await fetch(`/api/admin/analytics?export=${encodeURIComponent(kind)}`, {
+        cache: "no-store",
+        headers: token ? { "X-Admin-Token": token } : {}
+      });
+      if (!res.ok) {
+        onNotify?.(`⚠️ Export failed (HTTP ${res.status})`);
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `ludocrown_${kind}_${Date.now()}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onNotify?.(`⬇️ Downloaded ${kind.toUpperCase()} CSV!`);
+    } catch (e) {
+      onNotify?.(`⚠️ Export error: ${e.message}`);
+    } finally {
+      setBusyKey("");
+    }
+  }
+
   async function handleDropLifafa() {
-    const res = await fetch("/api/rewards", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "CREATE_LIFAFA",
-        creatorId: "ADMIN",
-        creatorName: "👑 Super Admin",
-        rewardType: lfType,
-        totalAmount: Number(lfAmount) || 100,
-        maxClaims: Number(lfMax) || 5,
-        note: lfNote
-      })
-    }).then((r) => r.json());
-    if (res.ok) {
-      onPublishCashSync?.("ALL", `🧧 Lucky Lifafa Dropped! Code: ${res.lifafa.code}`);
-      onNotify?.(`🧧 Dropped Lifafa ${res.lifafa.code} (${lfMax} claims)!`);
-      refreshAll();
+    if (busyKey === "LIFAFA") return;
+    const total = Math.max(10, Math.round(Number(lfAmount) || 0));
+    const maxC = Math.max(1, Math.min(100, Math.floor(Number(lfMax) || 5)));
+    if (total < maxC) {
+      onNotify?.(`⚠️ Total amount (${total}) must be >= Max Claims (${maxC})`);
+      return;
+    }
+    setBusyKey("LIFAFA");
+    try {
+      const res = await adminFetchJson("/api/rewards", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "CREATE_LIFAFA",
+          creatorId: "ADMIN",
+          creatorName: "👑 Super Admin",
+          rewardType: lfType,
+          totalAmount: total,
+          maxClaims: maxC,
+          note: lfNote
+        })
+      });
+      if (res.ok) {
+        onPublishCashSync?.("ALL", `🧧 Lucky Lifafa Dropped! Code: ${res.lifafa.code}`);
+        onNotify?.(`🧧 Dropped Lifafa ${res.lifafa.code} (${res.lifafa.maxClaims} claims × ${res.lifafa.perClaim})!`);
+        refreshAll();
+      } else {
+        onNotify?.(`⚠️ ${res.error || "Lifafa drop failed"}`);
+      }
+    } finally {
+      setBusyKey("");
     }
   }
 
   async function handleIssueScratch() {
-    if (!scrTarget) return;
+    if (!scrTarget || busyKey === "SCRATCH") return;
+    const amt = Math.max(1, Math.round(Number(scrAmt) || 0));
+    if (!amt) {
+      onNotify?.("⚠️ Enter valid positive prize amount");
+      return;
+    }
     const pl = dbPlayers.find((p) => p.playerId === scrTarget);
-    const res = await fetch("/api/rewards", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "ISSUE_SCRATCH",
-        playerId: scrTarget,
-        playerName: pl?.name || scrTarget,
-        rewardType: scrType,
-        amount: Number(scrAmt) || 25,
-        reason: "Super Admin VIP Scratch Card"
-      })
-    }).then((r) => r.json());
-    if (res.ok) {
-      onPublishCashSync?.(scrTarget, "🎟️ You received a VIP Scratch Card! Open Rewards to scratch!");
-      onNotify?.(`🎟️ Issued Scratch Card to ${pl?.name || scrTarget}!`);
-      refreshAll();
+    setBusyKey("SCRATCH");
+    try {
+      const res = await adminFetchJson("/api/rewards", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "ISSUE_SCRATCH",
+          playerId: scrTarget,
+          playerName: pl?.name || scrTarget,
+          rewardType: scrType,
+          amount: amt,
+          reason: "Super Admin VIP Scratch Card"
+        })
+      });
+      if (res.ok) {
+        onPublishCashSync?.(scrTarget, "🎟️ You received a VIP Scratch Card! Open Rewards to scratch!");
+        onNotify?.(`🎟️ Issued Scratch Card (${amt} ${scrType}) to ${pl?.name || scrTarget}!`);
+        refreshAll();
+      } else {
+        onNotify?.(`⚠️ ${res.error || "Failed to issue scratch card"}`);
+      }
+    } finally {
+      setBusyKey("");
     }
   }
 
   async function handlePayoutClanWar() {
-    const res = await fetch("/api/clubs", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "PAYOUT_CLAN_WAR" })
-    }).then((r) => r.json());
-    if (res.ok) {
-      onPublishCashSync?.("ALL", "🏟️ Weekly Clan War Chest Paid to Top-3 Clubs!");
-      onNotify?.("🏟️ Clan War Chest distributed!");
-      refreshAll();
-      onRefreshParent?.();
+    if (busyKey === "CLAN_PAY") return;
+    if (!window.confirm("Pay Weekly Clan War Chests to Top-3 active clubs and reset warPoints?")) return;
+    setBusyKey("CLAN_PAY");
+    try {
+      const res = await adminFetchJson("/api/clubs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "PAYOUT_CLAN_WAR" })
+      });
+      if (res.ok) {
+        onPublishCashSync?.("ALL", "🏟️ Weekly Clan War Chest Paid to Top-3 Clubs!");
+        onNotify?.("🏟️ Clan War Chest distributed!");
+        refreshAll();
+        onRefreshParent?.();
+      } else {
+        onNotify?.(`⚠️ ${res.error || "Clan war payout failed"}`);
+      }
+    } finally {
+      setBusyKey("");
     }
   }
 
   async function handleUpdateAgentRate(playerId, rate) {
-    const res = await fetch("/api/affiliate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "ADMIN_SET_RATE", playerId, commissionRatePct: rate })
-    }).then((r) => r.json());
-    if (res.ok) {
-      onNotify?.(`🤝 Set ${playerId} Affiliate Commission to ${rate}%`);
-      refreshAll();
+    const key = `AFF_${playerId}`;
+    if (busyKey === key) return;
+    setBusyKey(key);
+    try {
+      const res = await adminFetchJson("/api/affiliate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "ADMIN_SET_RATE", playerId, commissionRatePct: rate })
+      });
+      if (res.ok) {
+        onNotify?.(`🤝 Set ${playerId} Affiliate Commission to ${res.commissionRatePct}%`);
+        refreshAll();
+      } else {
+        onNotify?.(`⚠️ ${res.error || "Rate update failed"}`);
+      }
+    } finally {
+      setBusyKey("");
     }
   }
 
@@ -120,7 +193,6 @@ export default function AnalyticsEnterprisePanel({ config, dbPlayers, onPushConf
 
   return (
     <div className="space-y-4">
-      {/* 1. 7-DAY P&L KPIs + CSV EXPORTS */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
         <KpiBox icon="📥" label="7d Deposits" val={`₹${(t.deposits7d || 0).toLocaleString()}`} color="text-emerald-400" />
         <KpiBox icon="📤" label="7d Payouts" val={`₹${(t.withdrawals7d || 0).toLocaleString()}`} color="text-amber-300" />
@@ -130,7 +202,6 @@ export default function AnalyticsEnterprisePanel({ config, dbPlayers, onPushConf
         <KpiBox icon="🧧" label="Active Lifafas" val={t.activeLifafas || 0} color="text-pink-300" />
       </div>
 
-      {/* SVG 7-Day Financial Chart */}
       <div className="rounded-2xl bg-royal-800/90 border border-royal-gold/60 p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-black text-royal-gold">📊 7-Day Financial Analytics (Deposits vs Withdrawals vs Rake)</h3>
@@ -158,19 +229,19 @@ export default function AnalyticsEnterprisePanel({ config, dbPlayers, onPushConf
           </div>
           <div className="flex flex-wrap gap-1.5">
             {["deposits", "withdrawals", "players", "kyc", "ledger"].map((kind) => (
-              <a
+              <button
                 key={kind}
-                href={`/api/admin/analytics?export=${kind}`}
-                className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-[11px] font-black text-white"
+                disabled={busyKey === `CSV_${kind}`}
+                onClick={() => handleDownloadCsv(kind)}
+                className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-[11px] font-black text-white disabled:opacity-50"
               >
                 ⬇️ {kind.toUpperCase()} CSV
-              </a>
+              </button>
             ))}
           </div>
         </div>
       </div>
 
-      {/* 2. COMPLIANCE & ENTERPRISE SWITCHES (TDS, AFFILIATE %, TURBO MOVES) */}
       <div className="rounded-2xl bg-royal-800/90 border border-royal-gold/60 p-4 space-y-3">
         <h3 className="text-sm font-black text-royal-gold">🛡️ RMG Compliance (Auto-TDS), Affiliate % & Turbo Mode</h3>
         <label className="flex items-center justify-between bg-royal-900 rounded-xl px-3 py-2 cursor-pointer">
@@ -184,7 +255,7 @@ export default function AnalyticsEnterprisePanel({ config, dbPlayers, onPushConf
         </label>
         <div className="flex flex-wrap gap-2 items-center">
           <span className="text-xs font-bold text-blue-200">Default Lifetime Affiliate Commission %:</span>
-          {[5, 10, 15, 20, 25].map((pct) => (
+          {[0, 5, 10, 15, 20, 25].map((pct) => (
             <button
               key={pct}
               onClick={() => onPushConfig("AFFILIATE_PCT", `${pct}%`, { defaultAffiliatePercent: pct })}
@@ -196,7 +267,6 @@ export default function AnalyticsEnterprisePanel({ config, dbPlayers, onPushConf
         </div>
       </div>
 
-      {/* 3. DROP LUCKY LIFAFA & ISSUE SCRATCH CARDS */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="rounded-2xl bg-royal-800/90 border border-pink-400/60 p-4 space-y-2.5">
           <h3 className="text-sm font-black text-pink-300">🧧 Drop Global Lucky Lifafa (Red Packet)</h3>
@@ -205,12 +275,16 @@ export default function AnalyticsEnterprisePanel({ config, dbPlayers, onPushConf
               <option value="CASH_BONUS">💵 ₹ Bonus</option>
               <option value="COINS">🪙 Coins</option>
             </select>
-            <input value={lfAmount} onChange={(e) => setLfAmount(e.target.value)} placeholder="Total Amt" className="bg-royal-900 border border-blue-700 rounded-xl px-2 py-2 text-xs text-white" />
-            <input value={lfMax} onChange={(e) => setLfMax(e.target.value)} placeholder="Max Claims" className="bg-royal-900 border border-blue-700 rounded-xl px-2 py-2 text-xs text-white" />
+            <input type="number" min="10" value={lfAmount} onChange={(e) => setLfAmount(e.target.value)} placeholder="Total Amt" className="bg-royal-900 border border-blue-700 rounded-xl px-2 py-2 text-xs text-white" />
+            <input type="number" min="1" max="100" value={lfMax} onChange={(e) => setLfMax(e.target.value)} placeholder="Max Claims" className="bg-royal-900 border border-blue-700 rounded-xl px-2 py-2 text-xs text-white" />
           </div>
           <input value={lfNote} onChange={(e) => setLfNote(e.target.value)} placeholder="Lifafa Message" className="w-full bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs text-white" />
-          <button onClick={handleDropLifafa} className="w-full py-2 rounded-xl bg-pink-600 hover:bg-pink-500 font-black text-xs">
-            🧧 DROP LUCKY LIFAFA LIVE
+          <button
+            disabled={busyKey === "LIFAFA"}
+            onClick={handleDropLifafa}
+            className="w-full py-2 rounded-xl bg-pink-600 hover:bg-pink-500 font-black text-xs disabled:opacity-50"
+          >
+            {busyKey === "LIFAFA" ? "⏳ DROPPING..." : "🧧 DROP LUCKY LIFAFA LIVE"}
           </button>
           {lifafas.slice(0, 3).map((l) => (
             <div key={l.code} className="text-[11px] bg-royal-900 rounded-lg px-2.5 py-1.5 flex justify-between">
@@ -233,20 +307,27 @@ export default function AnalyticsEnterprisePanel({ config, dbPlayers, onPushConf
               <option value="COINS">🪙 Coins</option>
               <option value="DIAMONDS">💎 Diamonds</option>
             </select>
-            <input value={scrAmt} onChange={(e) => setScrAmt(e.target.value)} placeholder="Prize Amount" className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs text-white" />
+            <input type="number" min="1" value={scrAmt} onChange={(e) => setScrAmt(e.target.value)} placeholder="Prize Amount" className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs text-white" />
           </div>
-          <button onClick={handleIssueScratch} className="w-full py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-black text-xs">
-            🎟️ SEND SCRATCH CARD NOW
+          <button
+            disabled={busyKey === "SCRATCH"}
+            onClick={handleIssueScratch}
+            className="w-full py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-black text-xs disabled:opacity-50"
+          >
+            {busyKey === "SCRATCH" ? "⏳ SENDING..." : "🎟️ SEND SCRATCH CARD NOW"}
           </button>
         </div>
       </div>
 
-      {/* 4. CLUBS CLAN WARS & AFFILIATE AGENTS */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="rounded-2xl bg-royal-800/90 border border-royal-gold/60 p-4 space-y-2.5">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-black text-royal-gold">🏟️ Clubs & Weekly Clan Wars ({clubs.length})</h3>
-            <button onClick={handlePayoutClanWar} className="px-3 py-1 rounded-lg bg-amber-600 text-[11px] font-black">🏆 Pay Top-3 Chests</button>
+            <button
+              disabled={busyKey === "CLAN_PAY"}
+              onClick={handlePayoutClanWar}
+              className="px-3 py-1 rounded-lg bg-amber-600 text-[11px] font-black disabled:opacity-50"
+            >🏆 Pay Top-3 Chests</button>
           </div>
           {clubs.length === 0 ? (
             <p className="text-xs text-blue-200">No Royal Clubs created yet. Players can create/join Clubs inside the Android app!</p>
@@ -272,11 +353,12 @@ export default function AnalyticsEnterprisePanel({ config, dbPlayers, onPushConf
                 <div className="text-[10px] text-blue-200">Refs: {a.referralCount} • Earned: ₹{a.totalEarnedInr} • Claimable: ₹{a.claimableInr}</div>
               </div>
               <div className="flex gap-1">
-                {[10, 15, 20].map((r) => (
+                {[0, 10, 15, 20].map((r) => (
                   <button
                     key={r}
+                    disabled={busyKey === `AFF_${a.playerId}`}
                     onClick={() => handleUpdateAgentRate(a.playerId, r)}
-                    className={`px-2 py-1 rounded text-[10px] font-black ${a.commissionRatePct === r ? "bg-emerald-600" : "bg-royal-700"}`}
+                    className={`px-2 py-1 rounded text-[10px] font-black disabled:opacity-50 ${a.commissionRatePct === r ? "bg-emerald-600" : "bg-royal-700"}`}
                   >{r}%</button>
                 ))}
               </div>

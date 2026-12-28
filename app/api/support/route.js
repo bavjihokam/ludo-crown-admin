@@ -1,4 +1,5 @@
-import { getDb, jsonOk, jsonErr, CORS_HEADERS } from "../../../lib/mongodb";
+import { getDb, jsonOk, jsonErr, CORS_HEADERS, asSafeString, asFiniteNumber } from "../../../lib/mongodb";
+import { requireAdmin, verifyPlayerAccess } from "../../../lib/auth-token";
 
 export async function OPTIONS() {
   return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -6,9 +7,18 @@ export async function OPTIONS() {
 
 export async function GET(req) {
   try {
-    const { searchParams } = new URL(req.url);
-    const playerId = (searchParams.get("playerId") || "").trim();
     const db = await getDb();
+    const { searchParams } = new URL(req.url);
+    const playerId = asSafeString(searchParams.get("playerId"), 128);
+
+    if (playerId) {
+      const access = await verifyPlayerAccess(req, playerId, db);
+      if (!access.ok) return access.response;
+    } else {
+      const denied = await requireAdmin(req, db);
+      if (denied) return denied;
+    }
+
     const filter = playerId ? { playerId } : {};
     const tickets = await db
       .collection("support_tickets")
@@ -25,16 +35,19 @@ export async function GET(req) {
 export async function POST(req) {
   try {
     const body = await req.json();
-    const playerId = (body.playerId || "").trim();
-    const playerName = (body.playerName || playerId).trim();
-    const category = (body.category || "OTHER").toUpperCase();
-    const refCode = (body.refCode || "").trim();
-    const subject = (body.subject || `${category} Help`).trim();
-    const message = (body.message || "").trim();
+    const playerId = asSafeString(body.playerId, 128);
+    const playerName = asSafeString(body.playerName || playerId, 64);
+    const category = asSafeString(body.category || "OTHER", 24).toUpperCase();
+    const refCode = asSafeString(body.refCode, 64);
+    const subject = asSafeString(body.subject || `${category} Help`, 100);
+    const message = asSafeString(body.message, 500);
 
     if (!playerId || message.length < 3) return jsonErr("Enter your issue message", 400);
 
     const db = await getDb();
+    const access = await verifyPlayerAccess(req, playerId, db);
+    if (!access.ok) return access.response;
+
     const now = new Date();
     const ticketId = "TKT" + Date.now().toString().slice(-6) + Math.floor(10 + Math.random() * 89);
 
@@ -68,10 +81,10 @@ export async function POST(req) {
 export async function PATCH(req) {
   try {
     const body = await req.json();
-    const ticketId = (body.ticketId || "").trim();
-    const action = (body.action || "REPLY").toUpperCase();
-    const sender = (body.sender || "ADMIN").toUpperCase();
-    const text = (body.text || "").trim();
+    const ticketId = asSafeString(body.ticketId, 64);
+    const action = asSafeString(body.action || "REPLY", 24).toUpperCase();
+    const sender = asSafeString(body.sender || "ADMIN", 20).toUpperCase();
+    const text = asSafeString(body.text, 500);
 
     if (!ticketId) return jsonErr("ticketId required", 400);
     const db = await getDb();
@@ -83,6 +96,14 @@ export async function PATCH(req) {
 
     if (action === "REPLY") {
       if (!text) return jsonErr("Reply text required", 400);
+      if (sender === "ADMIN") {
+        const denied = await requireAdmin(req, db);
+        if (denied) return denied;
+      } else {
+        const access = await verifyPlayerAccess(req, ticket.playerId, db);
+        if (!access.ok) return access.response;
+      }
+
       const msg = {
         sender,
         senderName: sender === "ADMIN" ? "🛡️ Super Admin Support" : ticket.playerName,
@@ -101,6 +122,8 @@ export async function PATCH(req) {
     }
 
     if (action === "RESOLVE" || action === "CLOSE") {
+      const denied = await requireAdmin(req, db);
+      if (denied) return denied;
       const closeMsg = text
         ? { sender: "ADMIN", senderName: "🛡️ Super Admin Support", text, createdAt: now.toISOString() }
         : null;
@@ -112,9 +135,34 @@ export async function PATCH(req) {
     }
 
     if (action === "ADMIN_REFUND") {
-      const refundInr = Math.max(0, Number(body.refundInr) || 0);
-      const refundCoins = Math.max(0, Number(body.refundCoins) || 0);
-      if (refundInr <= 0 && refundCoins <= 0) return jsonErr("Specify refundInr or refundCoins", 400);
+      const denied = await requireAdmin(req, db);
+      if (denied) return denied;
+
+      const refundInr = Math.max(0, Math.round(asFiniteNumber(body.refundInr, 0) * 100) / 100);
+      const refundCoins = Math.max(0, Math.round(asFiniteNumber(body.refundCoins, 0)));
+      if (refundInr <= 0 && refundCoins <= 0) return jsonErr("Specify valid refundInr or refundCoins", 400);
+
+      // ATOMIC guard: prevent double-refunding an already RESOLVED ticket!
+      const replyNote =
+        text ||
+        `✅ Refund processed: ${refundInr > 0 ? `₹${refundInr} Cash ` : ""}${refundCoins > 0 ? `+${refundCoins} Coins` : ""}`.trim();
+      const lockedTicket = await col.findOneAndUpdate(
+        { ticketId, status: { $ne: "RESOLVED" } },
+        {
+          $inc: { refundedInr: refundInr },
+          $set: { status: "RESOLVED", updatedAt: now },
+          $push: {
+            messages: {
+              sender: "ADMIN",
+              senderName: "🛡️ Super Admin Support",
+              text: replyNote,
+              createdAt: now.toISOString()
+            }
+          }
+        },
+        { returnDocument: "after" }
+      );
+      if (!lockedTicket) return jsonErr("Ticket already resolved / refunded!", 409);
 
       let grant = null;
       const incFields = {};
@@ -124,6 +172,7 @@ export async function PATCH(req) {
       if (refundCoins > 0) {
         grant = {
           grantId: "SUP" + Date.now() + "_" + Math.floor(100 + Math.random() * 899),
+          mode: "DELTA",
           coinsDelta: refundCoins,
           diamondsDelta: 0,
           note: `Support Ticket ${ticketId} Refund`,
@@ -131,11 +180,11 @@ export async function PATCH(req) {
         };
         playerUpdate.$push = { pendingGrants: grant };
       }
-      await db.collection("players").updateOne({ playerId: ticket.playerId }, playerUpdate, { upsert: true });
+      await db.collection("players").updateOne({ playerId: ticket.playerId }, playerUpdate);
 
       if (refundInr > 0) {
         await db.collection("wallet_transactions").insertOne({
-          txnId: "SUPR" + Date.now(),
+          txnId: "SUPR" + Date.now() + "_" + Math.floor(10 + Math.random() * 89),
           playerId: ticket.playerId,
           playerName: ticket.playerName,
           type: "SUPPORT_REFUND",
@@ -148,32 +197,13 @@ export async function PATCH(req) {
         });
       }
 
-      const replyNote =
-        text ||
-        `✅ Refund processed: ${refundInr > 0 ? `₹${refundInr} Cash ` : ""}${refundCoins > 0 ? `+${refundCoins} Coins` : ""}`.trim();
-      await col.updateOne(
-        { ticketId },
-        {
-          $inc: { refundedInr: refundInr },
-          $set: { status: "RESOLVED", updatedAt: now },
-          $push: {
-            messages: {
-              sender: "ADMIN",
-              senderName: "🛡️ Super Admin Support",
-              text: replyNote,
-              createdAt: now.toISOString()
-            }
-          }
-        }
-      );
       await db.collection("audit_logs").insertOne({
         source: "WEB_ADMIN",
         action: "SUPPORT_REFUND",
         details: `${ticketId} (${ticket.playerName}): ₹${refundInr}, ${refundCoins} coins`,
         createdAt: now
       });
-      const fresh = await col.findOne({ ticketId });
-      return jsonOk({ ok: true, ticket: fresh, grant });
+      return jsonOk({ ok: true, ticket: lockedTicket, grant });
     }
 
     return jsonErr("Unknown support action", 400);

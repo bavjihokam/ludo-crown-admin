@@ -1,4 +1,13 @@
-import { getDb, jsonOk, jsonErr, CORS_HEADERS } from "../../../../lib/mongodb";
+import {
+  getDb,
+  jsonOk,
+  jsonErr,
+  CORS_HEADERS,
+  sanitizePlayer,
+  asSafeString,
+  asFiniteNumber
+} from "../../../../lib/mongodb";
+import { verifyPlayerAccess } from "../../../../lib/auth-token";
 
 export async function OPTIONS() {
   return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -27,17 +36,18 @@ function getVipTier(wager = 0) {
 export async function POST(req) {
   try {
     const p = await req.json();
-    const playerId = (p.playerId || p.linkedEmail || p.name || "guest_player").trim();
-    const db = await getDb();
-    const col = db.collection("players");
+    const playerId = asSafeString(p.playerId || p.linkedEmail || p.name || "guest_player", 128);
+    if (!playerId) return jsonErr("playerId required", 400);
 
+    const db = await getDb();
+    const access = await verifyPlayerAccess(req, playerId, db);
+    if (!access.ok) return access.response;
+
+    const col = db.collection("players");
     const existing = await col.findOne({ playerId });
     const now = new Date();
 
-    // Durable ACK-Based Admin Wallet Edit / Grant Claiming:
-    // - Replays all un-ACKed grants in chronological order (supports both exact SET and +/- DELTA!)
-    // - Only $pulls grants AFTER device explicitly ACKs them in alreadyAppliedGrantIds (or >7 days expired)
-    // - 100% immune to stale-device overwrites AND concurrent sync races!
+    // Durable ACK-Based Admin Wallet Edit / Grant Claiming
     const existingPending = Array.isArray(existing?.pendingGrants) ? existing.pendingGrants : [];
     const appliedSet = new Set(Array.isArray(p.alreadyAppliedGrantIds) ? p.alreadyAppliedGrantIds.map(String) : []);
     const claimedGrants = existingPending.filter((g) => g && g.grantId && !appliedSet.has(String(g.grantId)));
@@ -51,63 +61,80 @@ export async function POST(req) {
       })
       .map((g) => g.grantId);
 
-    let finalCoins = typeof p.coins === "number" ? Math.max(0, Math.round(p.coins)) : (existing?.coins ?? 2850);
-    let finalDiamonds = typeof p.diamonds === "number" ? Math.max(0, Math.round(p.diamonds)) : (existing?.diamonds ?? 150);
+    // Fix: If client omitted coins/diamonds, use existing DB value WITHOUT re-adding grants already reflected in DB!
+    const clientSentCoins = typeof p.coins === "number" && Number.isFinite(p.coins);
+    const clientSentDiamonds = typeof p.diamonds === "number" && Number.isFinite(p.diamonds);
 
-    for (const g of claimedGrants) {
-      if (String(g.mode || "").toUpperCase() === "SET") {
-        if (typeof g.setCoins === "number") finalCoins = Math.max(0, Math.round(g.setCoins));
-        if (typeof g.setDiamonds === "number") finalDiamonds = Math.max(0, Math.round(g.setDiamonds));
-      } else {
-        finalCoins = Math.max(0, Math.round(finalCoins + (Number(g.coinsDelta) || 0)));
-        finalDiamonds = Math.max(0, Math.round(finalDiamonds + (Number(g.diamondsDelta) || 0)));
+    let finalCoins = clientSentCoins ? Math.max(0, Math.round(p.coins)) : Math.max(0, Math.round(existing?.coins ?? 2850));
+    let finalDiamonds = clientSentDiamonds ? Math.max(0, Math.round(p.diamonds)) : Math.max(0, Math.round(existing?.diamonds ?? 150));
+
+    if (clientSentCoins || clientSentDiamonds) {
+      for (const g of claimedGrants) {
+        if (String(g.mode || "").toUpperCase() === "SET") {
+          if (clientSentCoins && typeof g.setCoins === "number") finalCoins = Math.max(0, Math.round(g.setCoins));
+          if (clientSentDiamonds && typeof g.setDiamonds === "number") finalDiamonds = Math.max(0, Math.round(g.setDiamonds));
+        } else {
+          if (clientSentCoins) finalCoins = Math.max(0, Math.round(finalCoins + (Number(g.coinsDelta) || 0)));
+          if (clientSentDiamonds) finalDiamonds = Math.max(0, Math.round(finalDiamonds + (Number(g.diamondsDelta) || 0)));
+        }
       }
     }
 
     const lifetimeWagerInr = Number(existing?.lifetimeWagerInr || 0);
     const vip = getVipTier(lifetimeWagerInr);
+    const safeOwned = Array.isArray(p.ownedItems) ? p.ownedItems.filter((x) => typeof x === "string").slice(0, 200) : [];
 
-    const doc = {
+    // CRITICAL FIX: NEVER $set cashDeposit / cashWinnings / cashBonus / kycStatus / noAds / kingPassActive on existing players!
+    // Doing so caused TOCTOU lost-update overwrites of concurrent deposits, withdrawals, escrows & admin edits.
+    // On first insert, ALWAYS use strict server defaults (₹0 Deposit, ₹0 Winnings, ₹50 Bonus, UNVERIFIED KYC).
+    const setDoc = {
       playerId,
-      userCode: existing?.userCode || p.userCode || makeUserCode(playerId),
-      deviceId: p.deviceId || existing?.deviceId || "",
-      name: p.name || existing?.name || "Player 1",
-      linkedEmail: p.linkedEmail || existing?.linkedEmail || "",
-      loginProvider: p.loginProvider || existing?.loginProvider || "Guest",
-      level: Math.max(Number(p.level) || 1, existing?.level || 1),
-      xp: Number(p.xp) || 0,
+      userCode: existing?.userCode || makeUserCode(playerId),
+      deviceId: asSafeString(p.deviceId, 64) || existing?.deviceId || "",
+      name: asSafeString(p.name, 32) || existing?.name || "Player 1",
+      linkedEmail: existing?.linkedEmail || asSafeString(p.linkedEmail, 128) || "",
+      loginProvider: existing?.loginProvider || asSafeString(p.loginProvider, 32) || "Guest",
+      level: Math.max(Math.min(999, Math.floor(asFiniteNumber(p.level, 1))), existing?.level || 1),
+      xp: typeof p.xp === "number" && Number.isFinite(p.xp) ? Math.max(0, Math.round(p.xp)) : Number(existing?.xp || 0),
       coins: finalCoins,
       diamonds: finalDiamonds,
-      gamesPlayed: Math.max(Number(p.gamesPlayed) || 0, existing?.gamesPlayed || 0),
-      gamesWon: Math.max(Number(p.gamesWon) || 0, existing?.gamesWon || 0),
-      captures: Math.max(Number(p.captures) || 0, existing?.captures || 0),
-      country: p.country || existing?.country || "India 🇮🇳",
-      equippedAvatarId: p.equippedAvatarId || existing?.equippedAvatarId || "royal_king",
-      ownedItems: Array.from(new Set([...(existing?.ownedItems || []), ...(p.ownedItems || [])])),
-      noAds: Boolean(p.noAds || existing?.noAds),
-      kingPassActive: Boolean(p.kingPassActive || existing?.kingPassActive),
-      banned: Boolean(existing?.banned),
-      muted: Boolean(existing?.muted),
-      // Authoritative Server INR 3-Bucket Wallet (Server is ALWAYS source of truth once created!)
-      cashDeposit: existing ? Number(existing.cashDeposit ?? 0) : Number(p.cashDeposit ?? 0),
-      cashWinnings: existing ? Number(existing.cashWinnings ?? 0) : Number(p.cashWinnings ?? 0),
-      cashBonus: existing ? Number(existing.cashBonus ?? 50) : Number(p.cashBonus ?? 50),
-      kycStatus: existing?.kycStatus || p.kycStatus || "UNVERIFIED",
-      referralCode: existing?.referralCode || p.referralCode || makeRefCode(playerId),
-      referredBy: existing?.referredBy || "",
-      referralCount: Number(existing?.referralCount || 0),
-      referralEarningsInr: Number(existing?.referralEarningsInr || 0),
-      lifetimeWagerInr,
+      gamesPlayed: Math.max(Math.floor(asFiniteNumber(p.gamesPlayed, 0)), existing?.gamesPlayed || 0),
+      gamesWon: Math.max(Math.floor(asFiniteNumber(p.gamesWon, 0)), existing?.gamesWon || 0),
+      captures: Math.max(Math.floor(asFiniteNumber(p.captures, 0)), existing?.captures || 0),
+      country: asSafeString(p.country, 48) || existing?.country || "India 🇮🇳",
+      equippedAvatarId: asSafeString(p.equippedAvatarId, 48) || existing?.equippedAvatarId || "royal_king",
+      ownedItems: Array.from(new Set([...(Array.isArray(existing?.ownedItems) ? existing.ownedItems : []), ...safeOwned])),
       vipTier: vip.vipTier,
       vipCashbackPct: vip.vipCashbackPct,
-      dailyDepositLimitInr: typeof p.dailyDepositLimitInr === "number" ? Math.max(0, p.dailyDepositLimitInr) : Number(existing?.dailyDepositLimitInr || 0),
       lastActiveAt: now,
       updatedAt: now
     };
 
+    // Responsible Gaming cap: only update when explicitly requested via flag (prevents logout/relogin resetting cap to 0!)
+    if (p.explicitDepositLimit === true && typeof p.dailyDepositLimitInr === "number" && Number.isFinite(p.dailyDepositLimitInr)) {
+      setDoc.dailyDepositLimitInr = Math.max(0, Math.round(p.dailyDepositLimitInr));
+    }
+
     const updateOps = {
-      $set: doc,
-      $setOnInsert: { createdAt: now, weeklyWins: 0 }
+      $set: setDoc,
+      $setOnInsert: {
+        createdAt: now,
+        weeklyWins: 0,
+        cashDeposit: 0,
+        cashWinnings: 0,
+        cashBonus: 50,
+        kycStatus: "UNVERIFIED",
+        noAds: false,
+        kingPassActive: false,
+        banned: false,
+        muted: false,
+        referralCode: makeRefCode(playerId + Math.floor(Math.random() * 999)),
+        referredBy: "",
+        referralCount: 0,
+        referralEarningsInr: 0,
+        lifetimeWagerInr: 0,
+        dailyDepositLimitInr: 0
+      }
     };
     if (ackedIdsToClear.length > 0) {
       updateOps.$pull = { pendingGrants: { grantId: { $in: ackedIdsToClear } } };
@@ -115,11 +142,7 @@ export async function POST(req) {
 
     await col.updateOne({ playerId }, updateOps, { upsert: true });
     const saved = await col.findOne({ playerId });
-    if (saved) {
-      delete saved.passwordHash;
-      delete saved.securityAnswerHash;
-    }
-    return jsonOk({ ok: true, player: saved, claimedGrants });
+    return jsonOk({ ok: true, player: sanitizePlayer(saved), claimedGrants });
   } catch (err) {
     return jsonErr(err.message || "Failed to sync player");
   }

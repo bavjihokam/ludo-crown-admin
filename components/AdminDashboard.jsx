@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { WebAdminMqttBridge } from "../lib/mqtt-admin-client";
+import { adminFetchJson, getAdminToken, setAdminToken, clearAdminToken } from "../lib/admin-fetch";
 import LiveBoardDirector from "./LiveBoardDirector";
 import RmgAdminPanel from "./RmgAdminPanel";
 import ProOpsAdminPanel from "./ProOpsAdminPanel";
@@ -10,7 +11,6 @@ import UserWalletEditModal from "./UserWalletEditModal";
 
 const DEFAULT_CONFIG = {
   configRev: 0,
-  adminPin: "2580",
   maintenanceMode: false,
   maintenanceMessage: "Scheduled Server Upgrade in progress. Back in 10 minutes!",
   globalAnnouncement: "",
@@ -52,7 +52,7 @@ const DEFAULT_CONFIG = {
     { code: "LUDO2026", rewardCoins: 10000, rewardDiamonds: 100, active: true, redeemedByMe: false }
   ],
   rmgEnabled: true,
-  rmgAllowTestTopup: true,
+  rmgAllowTestTopup: false,
   adminUpiId: "ludocrown@upi",
   adminUpiName: "Ludo Crown Official",
   minDepositInr: 50,
@@ -67,10 +67,10 @@ const DEFAULT_CONFIG = {
   allowOnlineBotFill: false,
   botFillWaitSeconds: 25,
   supremeMatchSeconds: 240,
-  latestAppVersion: "6.0.0",
+  latestAppVersion: "7.3.0",
   forceUpdateEnabled: false,
   apkDownloadUrl: "https://github.com/bavjihokam/ludo-crown-android/releases/latest",
-  updateReleaseNotes: "Ludo Crown v6.0 Pro: Real Login, Supreme Score Mode, Live Chat, Multi-Match Control, Support Desk & Scheduled Tournaments!",
+  updateReleaseNotes: "Ludo Crown v7.3.0: Full Security, Financial Atomicity, Real UPI QR & Live Control!",
   vipCashbackEnabled: true,
   tdsEnabled: false,
   tdsPercent: 30,
@@ -97,6 +97,7 @@ export default function AdminDashboard() {
   const [unlocked, setUnlocked] = useState(false);
   const [pinInput, setPinInput] = useState("");
   const [pinErr, setPinErr] = useState("");
+  const [unlocking, setUnlocking] = useState(false);
   const [activeTab, setActiveTab] = useState("overview");
 
   const [config, setConfig] = useState(DEFAULT_CONFIG);
@@ -110,13 +111,15 @@ export default function AdminDashboard() {
   const [liveMatches, setLiveMatches] = useState([]);
   const [selectedRoomCode, setSelectedRoomCode] = useState("");
   const selectedRoomRef = useRef("");
+  const liveFetchSeqRef = useRef(0);
   useEffect(() => {
     selectedRoomRef.current = selectedRoomCode;
   }, [selectedRoomCode]);
   const [auditLogs, setAuditLogs] = useState([
-    { id: "init", time: new Date().toLocaleTimeString(), source: "WEB_ADMIN", action: "CONSOLE_BOOT", details: "Ludo Crown v4.0 Web Super Admin ready" }
+    { id: "init", time: new Date().toLocaleTimeString(), source: "WEB_ADMIN", action: "CONSOLE_BOOT", details: "Ludo Crown v7.3 Web Super Admin ready" }
   ]);
   const [toast, setToast] = useState("");
+  const [busyKey, setBusyKey] = useState("");
 
   // Form states
   const [grantTarget, setGrantTarget] = useState("ALL");
@@ -135,18 +138,74 @@ export default function AdminDashboard() {
     configRef.current = config;
   }, [config]);
 
+  // Verify existing session token on mount (NEVER expose adminPin or private DB before server auth!)
+  useEffect(() => {
+    const existingTok = getAdminToken();
+    if (!existingTok) return;
+    adminFetchJson("/api/admin/auth").then((res) => {
+      if (res?.ok && res.authorized) {
+        setUnlocked(true);
+      } else {
+        clearAdminToken();
+      }
+    });
+  }, []);
+
+  async function handlePinUnlock() {
+    if (unlocking) return;
+    const cleanPin = pinInput.trim();
+    if (cleanPin.length < 4) {
+      setPinErr("Enter your Super Admin PIN.");
+      return;
+    }
+    setUnlocking(true);
+    setPinErr("");
+    try {
+      const res = await adminFetchJson("/api/admin/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin: cleanPin })
+      });
+      if (res?.ok && res.adminToken) {
+        setAdminToken(res.adminToken);
+        setUnlocked(true);
+        setPinInput("");
+      } else {
+        setPinErr(res?.error || "Incorrect Super Admin PIN!");
+      }
+    } finally {
+      setUnlocking(false);
+    }
+  }
+
   async function fetchLiveMatchFromMongo(explicitRoom) {
+    const reqSeq = ++liveFetchSeqRef.current;
     try {
       const targetRoom = explicitRoom !== undefined ? explicitRoom : selectedRoomRef.current;
       const qs = targetRoom ? `?roomCode=${encodeURIComponent(targetRoom)}` : "";
-      const res = await fetch(`/api/match/live${qs}`, { cache: "no-store" }).then((r) => r.json()).catch(() => null);
+      const res = await adminFetchJson(`/api/match/live${qs}`);
+      if (reqSeq !== liveFetchSeqRef.current) return; // Drop stale in-flight poll!
       if (res?.ok) {
-        if (Array.isArray(res.liveMatches)) setLiveMatches(res.liveMatches);
+        const list = Array.isArray(res.liveMatches) ? res.liveMatches : [];
+        setLiveMatches(list);
         if (res.liveMatch && res.liveMatch.active) {
           setLiveMatch(res.liveMatch);
           if (!selectedRoomRef.current && res.liveMatch.roomCode) {
             selectedRoomRef.current = res.liveMatch.roomCode;
             setSelectedRoomCode(res.liveMatch.roomCode);
+          }
+        } else if (list.length > 0 && targetRoom && !list.some((m) => m.roomCode === targetRoom)) {
+          // Selected room ended — switch cleanly to another live match if any
+          const nextRc = list[0].roomCode;
+          selectedRoomRef.current = nextRc;
+          setSelectedRoomCode(nextRc);
+          fetchLiveMatchFromMongo(nextRc);
+        } else {
+          // Match ended — clear frozen board cleanly!
+          setLiveMatch(null);
+          if (!list.length) {
+            selectedRoomRef.current = "";
+            setSelectedRoomCode("");
           }
         }
       }
@@ -155,45 +214,46 @@ export default function AdminDashboard() {
 
   async function refreshFromMongo() {
     try {
+      const targetRoom = selectedRoomRef.current;
+      const lmUrl = targetRoom ? `/api/match/live?roomCode=${encodeURIComponent(targetRoom)}` : "/api/match/live";
       const [hRes, cRes, pRes, mRes, aRes, lmRes] = await Promise.all([
-        fetch("/api/health", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
-        fetch("/api/admin/config", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
-        fetch("/api/players", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
-        fetch("/api/matches", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
-        fetch("/api/admin/audit", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
-        fetch("/api/match/live", { cache: "no-store" }).then((r) => r.json()).catch(() => null)
+        adminFetchJson("/api/health"),
+        adminFetchJson("/api/admin/config"),
+        adminFetchJson("/api/players"),
+        adminFetchJson("/api/matches"),
+        adminFetchJson("/api/admin/audit"),
+        adminFetchJson(lmUrl)
       ]);
       if (hRes?.ok) setDbHealth(hRes);
       if (cRes?.ok && cRes.config) {
         const merged = { ...DEFAULT_CONFIG, ...cRes.config };
+        delete merged.adminPin;
         configRef.current = merged;
         setConfig(merged);
-        try { localStorage.setItem("ludo_crown_web_admin_cfg", JSON.stringify(merged)); } catch {}
       }
       if (pRes?.ok && Array.isArray(pRes.players)) setDbPlayers(pRes.players);
       if (mRes?.ok && Array.isArray(mRes.matches)) setDbMatches(mRes.matches);
-      if (lmRes?.ok && lmRes.liveMatch?.active) setLiveMatch(lmRes.liveMatch);
+      if (lmRes?.ok) {
+        if (Array.isArray(lmRes.liveMatches)) setLiveMatches(lmRes.liveMatches);
+        setLiveMatch(lmRes.liveMatch?.active ? lmRes.liveMatch : null);
+      }
       if (aRes?.ok && Array.isArray(aRes.logs)) {
-        setAuditLogs(aRes.logs.map((l, idx) => ({
-          id: l._id || String(idx),
-          time: l.createdAt ? new Date(l.createdAt).toLocaleTimeString() : "",
-          source: l.source || "DB",
-          action: l.action || "",
-          details: l.details || ""
-        })));
+        setAuditLogs(
+          aRes.logs.map((l, idx) => ({
+            id: l._id || String(idx),
+            time: l.createdAt ? new Date(l.createdAt).toLocaleTimeString() : "",
+            source: l.source || "DB",
+            action: l.action || "",
+            details: l.details || ""
+          }))
+        );
       }
     } catch {}
   }
 
+  // Only load MongoDB admin data & connect MQTT AFTER server-verified PIN unlock!
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem("ludo_crown_web_admin_cfg");
-      if (saved) {
-        const parsed = { ...DEFAULT_CONFIG, ...JSON.parse(saved) };
-        configRef.current = parsed;
-        setConfig(parsed);
-      }
-    } catch {}
+    if (!unlocked) return;
     refreshFromMongo();
 
     const bridge = new WebAdminMqttBridge({
@@ -204,15 +264,16 @@ export default function AdminDashboard() {
       onConfigReceived: (jsonStr) => {
         try {
           const parsed = JSON.parse(jsonStr);
+          delete parsed.adminPin;
           const incomingRev = Number(parsed.configRev || 0);
           const currentRev = Number(configRef.current.configRev || 0);
-          if (incomingRev > 0 && currentRev > 0 && incomingRev < currentRev) {
-            return; // Ignore older retained MQTT snapshot
+          // Strict monotonic guard: reject older OR configRev:0 retained payloads!
+          if (currentRev > 0 && incomingRev < currentRev) {
+            return;
           }
           const merged = { ...configRef.current, ...parsed };
           configRef.current = merged;
           setConfig(merged);
-          try { localStorage.setItem("ludo_crown_web_admin_cfg", JSON.stringify(merged)); } catch {}
           setAuditLogs((logs) => [
             { id: Date.now() + "", time: new Date().toLocaleTimeString(), source: "ANDROID_APP", action: "CONFIG_RECEIVED", details: "Synced live update from Android App" },
             ...logs
@@ -223,57 +284,71 @@ export default function AdminDashboard() {
         setDevices((prev) => [dev, ...prev.filter((d) => d.name !== dev.name)].slice(0, 20));
       },
       onLiveMatchReceived: (snap) => {
-        setLiveMatch(snap);
+        if (!snap?.roomCode) return;
+        const sel = selectedRoomRef.current;
+        if (!sel || snap.roomCode === sel) {
+          if (snap.active) {
+            setLiveMatch(snap);
+            if (!sel) {
+              selectedRoomRef.current = snap.roomCode;
+              setSelectedRoomCode(snap.roomCode);
+            }
+          } else if (snap.roomCode === sel) {
+            setLiveMatch(null);
+          }
+        }
       }
     });
     bridge.connect();
     bridgeRef.current = bridge;
     return () => bridge.disconnect();
-  }, []);
+  }, [unlocked]);
 
-  // Instantly fetch live board + send REQ_STATE ping whenever Live Game Control tab opens!
   useEffect(() => {
-    if (activeTab !== "livegame") return;
+    if (!unlocked || activeTab !== "livegame") return;
     fetchLiveMatchFromMongo();
-    bridgeRef.current?.publishMatchDirectorCmd("REQ_STATE", "NOW");
+    bridgeRef.current?.publishMatchDirectorCmd("REQ_STATE", "NOW", "ALL");
     const poll = setInterval(() => {
       fetchLiveMatchFromMongo();
     }, 1500);
     return () => clearInterval(poll);
-  }, [activeTab]);
+  }, [unlocked, activeTab]);
 
   function notify(msg) {
     setToast(msg);
-    setTimeout(() => setToast(""), 2600);
+    setTimeout(() => setToast(""), 3000);
   }
 
-  function pushUpdate(action, details, updater) {
+  async function pushUpdate(action, details, updater) {
     const prev = configRef.current;
     const rawNext = typeof updater === "function" ? updater(prev) : { ...prev, ...updater };
-    const next = { ...rawNext, configRev: Number(prev.configRev || 0) + 1 };
-    configRef.current = next;
-    setConfig(next);
-    try { localStorage.setItem("ludo_crown_web_admin_cfg", JSON.stringify(next)); } catch {}
-    bridgeRef.current?.publishConfig(next);
-    // Persist permanently to MongoDB Atlas (outside setState updater so zero double-writes!)
-    fetch("/api/admin/config", {
+    const next = { ...rawNext, rmgAllowTestTopup: false, configRev: Number(prev.configRev || 0) + 1 };
+    const uiCopy = { ...next };
+    delete uiCopy.adminPin;
+    configRef.current = uiCopy;
+    setConfig(uiCopy);
+
+    const res = await adminFetchJson("/api/admin/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ config: next, action, details, source: "WEB_ADMIN" })
-    })
-      .then((r) => r.json())
-      .then((res) => {
-        if (res?.ok && res.config) {
-          const confirmed = { ...DEFAULT_CONFIG, ...res.config };
-          if (Number(confirmed.configRev || 0) >= Number(configRef.current.configRev || 0)) {
-            configRef.current = confirmed;
-            setConfig(confirmed);
-            bridgeRef.current?.publishConfig(confirmed);
-            try { localStorage.setItem("ludo_crown_web_admin_cfg", JSON.stringify(confirmed)); } catch {}
-          }
-        }
-      })
-      .catch(() => {});
+    });
+
+    if (!res?.ok) {
+      // Revert optimistic UI update on failure!
+      configRef.current = prev;
+      setConfig(prev);
+      notify(`⚠️ Failed to save ${action}: ${res?.error || "Server error"}`);
+      return;
+    }
+
+    const confirmed = { ...DEFAULT_CONFIG, ...(res.config || uiCopy) };
+    delete confirmed.adminPin;
+    if (Number(confirmed.configRev || 0) >= Number(configRef.current.configRev || 0)) {
+      configRef.current = confirmed;
+      setConfig(confirmed);
+      bridgeRef.current?.publishConfig(confirmed);
+    }
     setAuditLogs((logs) => [
       { id: Date.now() + "", time: new Date().toLocaleTimeString(), source: "WEB_ADMIN", action, details },
       ...logs
@@ -286,28 +361,27 @@ export default function AdminDashboard() {
       <main className="min-h-screen flex items-center justify-center p-4">
         <div className="w-full max-w-md rounded-2xl bg-royal-800/95 border-2 border-royal-gold p-6 shadow-2xl text-center">
           <div className="inline-block px-5 py-1.5 rounded-lg bg-gradient-to-b from-red-600 to-red-900 border border-royal-gold text-royal-gold font-black text-sm mb-4">
-            🛡️ LUDO CROWN v7.2 RMG — WEB SUPER ADMIN
+            🛡️ LUDO CROWN v7.3 RMG — WEB SUPER ADMIN
           </div>
           <p className="text-blue-200 text-xs mb-4">
-            Real-Time Cloud Synced with Android App ({cloudMsg})
+            Server-Verified Super Admin Authentication
           </p>
           <input
             type="password"
-            maxLength={4}
+            maxLength={8}
             value={pinInput}
-            onChange={(e) => { setPinInput(e.target.value.replace(/\D/g, "")); setPinErr(""); }}
-            placeholder="Enter Admin PIN (default 2580)"
-            className="w-full text-center text-2xl tracking-[0.6em] font-black bg-royal-900 border-2 border-royal-gold/70 rounded-xl py-3 px-4 text-royal-gold outline-none mb-3"
+            onChange={(e) => { setPinInput(e.target.value); setPinErr(""); }}
+            onKeyDown={(e) => { if (e.key === "Enter") handlePinUnlock(); }}
+            placeholder="Enter Super Admin PIN"
+            className="w-full text-center text-2xl tracking-[0.4em] font-black bg-royal-900 border-2 border-royal-gold/70 rounded-xl py-3 px-4 text-royal-gold outline-none mb-3"
           />
           {pinErr && <p className="text-red-400 text-xs font-bold mb-3">{pinErr}</p>}
           <button
-            onClick={() => {
-              if (pinInput === config.adminPin) setUnlocked(true);
-              else setPinErr("Incorrect PIN! Default is 2580.");
-            }}
-            className="w-full py-3 rounded-full bg-gradient-to-b from-green-500 to-green-700 border-2 border-green-200 font-black text-white shadow-lg"
+            disabled={unlocking}
+            onClick={handlePinUnlock}
+            className="w-full py-3 rounded-full bg-gradient-to-b from-green-500 to-green-700 border-2 border-green-200 font-black text-white shadow-lg disabled:opacity-50"
           >
-            🔓 UNLOCK COMMAND CENTER
+            {unlocking ? "⏳ VERIFYING PIN..." : "🔓 UNLOCK COMMAND CENTER"}
           </button>
         </div>
       </main>
@@ -316,10 +390,9 @@ export default function AdminDashboard() {
 
   return (
     <div className="min-h-screen flex flex-col">
-      {/* Header */}
       <header className="sticky top-0 z-30 bg-royal-800/95 backdrop-blur border-b-2 border-royal-gold px-4 py-3 flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-lg font-black text-royal-gold tracking-wide">👑 LUDO CROWN — SUPER ADMIN COMMAND CENTER</h1>
+          <h1 className="text-lg font-black text-royal-gold tracking-wide">👑 LUDO CROWN v7.3 — SUPER ADMIN COMMAND CENTER</h1>
           <p className="text-xs font-bold text-blue-200">
             <span className={dbHealth.connected ? "text-emerald-400" : "text-red-400"}>
               {dbHealth.connected ? `🍃 MongoDB Atlas (${dbHealth.database}) CONNECTED` : "🍃 MongoDB Connecting..."}
@@ -328,27 +401,39 @@ export default function AdminDashboard() {
             <span className={cloudOnline ? "text-green-400" : "text-yellow-400"}>{cloudMsg}</span>
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span className={`px-3 py-1 rounded-full text-xs font-black ${config.maintenanceMode ? "bg-red-600" : "bg-green-700"}`}>
             {config.maintenanceMode ? "🚧 MAINTENANCE ON" : "✅ LIVE"}
           </span>
+          {!cloudOnline && (
+            <button
+              onClick={() => bridgeRef.current?.reconnect()}
+              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-xs font-black"
+            >
+              🔌 Reconnect
+            </button>
+          )}
           <button
             onClick={() => pushUpdate("FORCE_SYNC_ALL", "Manual full config push to Android devices", (c) => c)}
             className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 border border-royal-gold text-xs font-black"
           >
             📡 Sync All Phones
           </button>
+          <button
+            onClick={() => { clearAdminToken(); setUnlocked(false); }}
+            className="px-3 py-1.5 rounded-lg bg-red-800 hover:bg-red-700 text-xs font-black"
+          >
+            🔒 Lock
+          </button>
         </div>
       </header>
 
-      {/* Toast */}
       {toast && (
         <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 px-5 py-2 rounded-full bg-royal-900 border-2 border-royal-gold text-royal-gold font-black text-sm shadow-xl">
           {toast}
         </div>
       )}
 
-      {/* Navigation Tabs */}
       <nav className="flex gap-2 overflow-x-auto bg-royal-900 px-4 py-2.5 border-b border-blue-900">
         {TABS.map((t) => (
           <button
@@ -365,7 +450,6 @@ export default function AdminDashboard() {
         ))}
       </nav>
 
-      {/* Main Content */}
       <main className="flex-1 max-w-5xl w-full mx-auto p-4 space-y-4">
         {activeTab === "analytics" && (
           <AnalyticsEnterprisePanel
@@ -413,10 +497,13 @@ export default function AdminDashboard() {
             onRefreshLive={() => fetchLiveMatchFromMongo()}
             onSendCmd={async (cmd, args) => {
               const targetRoom = selectedRoomRef.current || liveMatch?.roomCode || "";
-              // 1) Instant MQTT push (<100ms when phone is in foreground)
-              bridgeRef.current?.publishMatchDirectorCmd(cmd, args);
+              const cmdId = "cmd_" + Date.now() + "_" + Math.floor(100 + Math.random() * 899);
 
-              // 2) Durable Room-Scoped MongoDB persistence (100% guaranteed for multi-match & same-phone switching!)
+              // 1) Room-scoped MQTT push with unique cmdId (ZERO cross-room bleed, ZERO double execution!)
+              bridgeRef.current?.publishMatchDirectorCmd(cmd, args, targetRoom || "ALL", cmdId);
+
+              // 2) Durable Room-Scoped MongoDB persistence
+              let res = { ok: true };
               if (cmd === "SET_PLAYER_DICE") {
                 const [sStr, vStr, rStr] = String(args).split(",");
                 const seatIndex = Number(sStr) || 0;
@@ -436,27 +523,31 @@ export default function AdminDashboard() {
                   }
                   return { ...cur, queuedDiceBySeat: nextMap, repeatLockSeats: nextRep };
                 });
-                fetch("/api/match/live", {
+                res = await adminFetchJson("/api/match/live", {
                   method: "PATCH",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({ roomCode: targetRoom, action: "SET_PLAYER_DICE", seatIndex, value, repeatLock })
-                }).catch(() => {});
+                });
               } else if (cmd === "CLEAR_ALL_DICE") {
                 setLiveMatch((cur) => (cur ? { ...cur, queuedDiceBySeat: {}, repeatLockSeats: [] } : cur));
-                fetch("/api/match/live", {
+                res = await adminFetchJson("/api/match/live", {
                   method: "PATCH",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({ roomCode: targetRoom, action: "CLEAR_ALL_DICE" })
-                }).catch(() => {});
+                });
               } else if (cmd !== "REQ_STATE") {
-                fetch("/api/match/live", {
+                res = await adminFetchJson("/api/match/live", {
                   method: "PATCH",
                   headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ roomCode: targetRoom, action: "QUEUE_CMD", cmd, args })
-                }).catch(() => {});
+                  body: JSON.stringify({ roomCode: targetRoom, action: "QUEUE_CMD", cmd, args, cmdId })
+                });
               }
 
               if (cmd !== "REQ_STATE") {
+                if (!res?.ok) {
+                  notify(`⚠️ Live command failed: ${res?.error || "Error"}`);
+                  return;
+                }
                 setAuditLogs((l) => [
                   { id: Date.now() + "", time: new Date().toLocaleTimeString(), source: "WEB_ADMIN", action: `LIVE_${cmd}`, details: `[${targetRoom || "LIVE"}] ${args}` },
                   ...l
@@ -501,7 +592,7 @@ export default function AdminDashboard() {
 
             <SectionCard title="📱 Connected Android Phones (Live Telemetry)">
               {devices.length === 0 ? (
-                <p className="text-xs text-blue-300">Open Ludo Crown v4.0 on your phone to see live heartbeats appear here automatically!</p>
+                <p className="text-xs text-blue-300">Open Ludo Crown v7.3 on your phone to see live heartbeats appear here automatically!</p>
               ) : (
                 <div className="space-y-2">
                   {devices.map((d) => (
@@ -521,10 +612,10 @@ export default function AdminDashboard() {
 
         {activeTab === "liveops" && (
           <>
-            <SectionCard title="📢 Global Announcement Ticker (Live Banner on All Phones)">
+            <SectionCard title="📢 Global Announcement Ticker & Maintenance Message">
               <div className="flex flex-col sm:flex-row gap-2">
                 <input
-                  value={config.globalAnnouncement}
+                  value={config.globalAnnouncement ?? ""}
                   onChange={(e) => setConfig({ ...config, globalAnnouncement: e.target.value })}
                   placeholder="e.g. 🔥 Weekend 2X Coins Event Live Now!"
                   className="flex-1 bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-sm text-white"
@@ -536,12 +627,20 @@ export default function AdminDashboard() {
                   📡 PUSH LIVE
                 </button>
               </div>
-              <input
-                value={config.maintenanceMessage}
-                onChange={(e) => setConfig({ ...config, maintenanceMessage: e.target.value })}
-                placeholder="Maintenance Lock Message"
-                className="w-full bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-sm text-white"
-              />
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  value={config.maintenanceMessage ?? ""}
+                  onChange={(e) => setConfig({ ...config, maintenanceMessage: e.target.value })}
+                  placeholder="Maintenance Lock Message"
+                  className="flex-1 bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-sm text-white"
+                />
+                <button
+                  onClick={() => pushUpdate("SAVE_MAINT_MSG", config.maintenanceMessage || "", (c) => c)}
+                  className="px-4 py-2 rounded-xl bg-blue-600 font-black text-xs"
+                >
+                  💾 SAVE MSG
+                </button>
+              </div>
             </SectionCard>
 
             <SectionCard title="🚀 Force App Auto-Update & APK Download Manager">
@@ -557,26 +656,26 @@ export default function AdminDashboard() {
               />
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <input
-                  value={config.latestAppVersion || "6.0.0"}
+                  value={config.latestAppVersion ?? ""}
                   onChange={(e) => setConfig({ ...config, latestAppVersion: e.target.value })}
-                  placeholder="Latest Version (e.g. 6.0.0)"
+                  placeholder="Latest Version (e.g. 7.3.0)"
                   className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs text-white"
                 />
                 <input
-                  value={config.minRequiredVersion || "5.0.0"}
+                  value={config.minRequiredVersion ?? ""}
                   onChange={(e) => setConfig({ ...config, minRequiredVersion: e.target.value })}
-                  placeholder="Min Required Version (e.g. 5.2.0)"
+                  placeholder="Min Required Version (e.g. 7.0.0)"
                   className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs text-white"
                 />
               </div>
               <input
-                value={config.apkDownloadUrl || ""}
+                value={config.apkDownloadUrl ?? ""}
                 onChange={(e) => setConfig({ ...config, apkDownloadUrl: e.target.value })}
-                placeholder="APK Download URL (GitHub Release / Drive / Direct Link)"
+                placeholder="HTTPS APK Download URL (GitHub Release / Direct Link)"
                 className="w-full bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs text-white"
               />
               <input
-                value={config.updateReleaseNotes || ""}
+                value={config.updateReleaseNotes ?? ""}
                 onChange={(e) => setConfig({ ...config, updateReleaseNotes: e.target.value })}
                 placeholder="Release Notes shown in Update Popup"
                 className="w-full bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs text-white"
@@ -632,28 +731,36 @@ export default function AdminDashboard() {
                 <input value={grantNote} onChange={(e) => setGrantNote(e.target.value)} placeholder="Notification Note" className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-sm" />
               </div>
               <button
+                disabled={busyKey === "BULK_GRANT"}
                 onClick={async () => {
-                  const c = Number(grantCoins) || 0;
-                  const d = Number(grantDiamonds) || 0;
+                  const c = Math.max(0, Math.round(Number(grantCoins) || 0));
+                  const d = Math.max(0, Math.round(Number(grantDiamonds) || 0));
                   if (!c && !d) return;
-                  const targets = grantTarget === "ALL" ? dbPlayers.map((p) => p.playerId) : [grantTarget];
-                  for (const pid of targets) {
-                    const res = await fetch("/api/players", {
-                      method: "PATCH",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({ playerId: pid, coinsDelta: c, diamondsDelta: d, reason: grantNote || "Admin Gift" })
-                    }).then((r) => r.json()).catch(() => null);
-                    bridgeRef.current?.publishRemoteGrant(c, d, grantNote, pid, res?.grant?.grantId || "");
+                  if (grantTarget === "ALL" && !window.confirm(`Send +${c} Coins & +${d} Diamonds to ALL ${dbPlayers.length} loaded players?`)) return;
+                  setBusyKey("BULK_GRANT");
+                  try {
+                    const targets = grantTarget === "ALL" ? dbPlayers.map((p) => p.playerId) : [grantTarget];
+                    let okCount = 0;
+                    for (const pid of targets) {
+                      const res = await adminFetchJson("/api/players", {
+                        method: "PATCH",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ playerId: pid, coinsDelta: c, diamondsDelta: d, reason: grantNote || "Admin Gift" })
+                      });
+                      if (res?.ok) {
+                        okCount++;
+                        bridgeRef.current?.publishRemoteGrant(c, d, grantNote, pid, res?.grant?.grantId || "");
+                      }
+                    }
+                    refreshFromMongo();
+                    notify(okCount > 0 ? `🎁 Credited +${c} Coins & +${d} Diamonds to ${okCount} player(s)!` : "⚠️ Gift failed!");
+                  } finally {
+                    setBusyKey("");
                   }
-                  if (targets.length === 0) {
-                    bridgeRef.current?.publishRemoteGrant(c, d, grantNote, "ALL", "GRT" + Date.now());
-                  }
-                  refreshFromMongo();
-                  notify(`🎁 Credited +${c} Coins & +${d} Diamonds to ${grantTarget === "ALL" ? "ALL Players" : grantTarget}!`);
                 }}
-                className="w-full py-2.5 rounded-xl bg-gradient-to-b from-green-500 to-green-700 font-black text-sm border border-green-200"
+                className="w-full py-2.5 rounded-xl bg-gradient-to-b from-green-500 to-green-700 font-black text-sm border border-green-200 disabled:opacity-50"
               >
-                🚀 SEND DURABLE WALLET GIFT NOW
+                {busyKey === "BULK_GRANT" ? "⏳ SENDING..." : "🚀 SEND DURABLE WALLET GIFT NOW"}
               </button>
             </SectionCard>
 
@@ -689,12 +796,18 @@ export default function AdminDashboard() {
           <SectionCard title="🎟️ Live Promo Code Generator (Redeemable Immediately in Android Store)">
             <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
               <input value={newPromo.code} onChange={(e) => setNewPromo({ ...newPromo, code: e.target.value.toUpperCase() })} placeholder="CODE (e.g. FEST5000)" className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-sm" />
-              <input value={newPromo.coins} onChange={(e) => setNewPromo({ ...newPromo, coins: e.target.value })} placeholder="Coins" className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-sm" />
-              <input value={newPromo.diamonds} onChange={(e) => setNewPromo({ ...newPromo, diamonds: e.target.value })} placeholder="Diamonds" className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-sm" />
+              <input value={newPromo.coins} onChange={(e) => setNewPromo({ ...newPromo, coins: e.target.value })} placeholder="Coins (0 allowed)" className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-sm" />
+              <input value={newPromo.diamonds} onChange={(e) => setNewPromo({ ...newPromo, diamonds: e.target.value })} placeholder="Diamonds (0 allowed)" className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-sm" />
               <button
                 onClick={() => {
                   if (!newPromo.code.trim()) return;
-                  const item = { code: newPromo.code.trim(), rewardCoins: Number(newPromo.coins) || 1000, rewardDiamonds: Number(newPromo.diamonds) || 10, active: true, redeemedByMe: false };
+                  const cParsed = newPromo.coins.trim() === "" ? 0 : Math.max(0, Math.round(Number(newPromo.coins) || 0));
+                  const dParsed = newPromo.diamonds.trim() === "" ? 0 : Math.max(0, Math.round(Number(newPromo.diamonds) || 0));
+                  if (cParsed === 0 && dParsed === 0) {
+                    notify("⚠️ Set at least Coins or Diamonds > 0");
+                    return;
+                  }
+                  const item = { code: newPromo.code.trim(), rewardCoins: cParsed, rewardDiamonds: dParsed, active: true, redeemedByMe: false };
                   pushUpdate("CREATE_PROMO", item.code, (cur) => ({ ...cur, promoCodes: [item, ...cur.promoCodes.filter((p) => p.code !== item.code)] }));
                   setNewPromo({ code: "", coins: "5000", diamonds: "50" });
                 }}
@@ -742,8 +855,8 @@ export default function AdminDashboard() {
                 </button>
               ))}
             </div>
-            <input value={config.admobBannerId} onChange={(e) => setConfig({ ...config, admobBannerId: e.target.value })} placeholder="AdMob Banner ID" className="w-full bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs" />
-            <input value={config.admobRewardedId} onChange={(e) => setConfig({ ...config, admobRewardedId: e.target.value })} placeholder="AdMob Rewarded ID" className="w-full bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs" />
+            <input value={config.admobBannerId ?? ""} onChange={(e) => setConfig({ ...config, admobBannerId: e.target.value })} placeholder="AdMob Banner ID" className="w-full bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs" />
+            <input value={config.admobRewardedId ?? ""} onChange={(e) => setConfig({ ...config, admobRewardedId: e.target.value })} placeholder="AdMob Rewarded ID" className="w-full bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs" />
             <button onClick={() => pushUpdate("SAVE_ADMOB_IDS", "Updated AdMob IDs", (c) => c)} className="px-4 py-2 rounded-xl bg-blue-600 font-black text-xs">💾 Push AdMob IDs Live</button>
           </SectionCard>
         )}
@@ -811,7 +924,9 @@ export default function AdminDashboard() {
                       return (
                         String(pl.name || "").toLowerCase().includes(q) ||
                         String(pl.playerId || "").toLowerCase().includes(q) ||
-                        String(pl.userCode || "").toLowerCase().includes(q)
+                        String(pl.userCode || "").toLowerCase().includes(q) ||
+                        String(pl.linkedEmail || "").toLowerCase().includes(q) ||
+                        String(pl.authIdentifier || "").toLowerCase().includes(q)
                       );
                     })
                     .map((pl) => (
@@ -841,39 +956,69 @@ export default function AdminDashboard() {
                           className="px-3 py-1.5 rounded-lg bg-gradient-to-b from-royal-gold to-amber-500 text-slate-950 text-xs font-black shadow"
                         >✏️ Edit Wallet</button>
                         <button
+                          disabled={busyKey === `5K_${pl.playerId}`}
                           onClick={async () => {
-                            const res = await fetch("/api/players", {
-                              method: "PATCH",
-                              headers: { "Content-Type": "application/json" },
-                              body: JSON.stringify({ playerId: pl.playerId, coinsDelta: 5000, reason: "Admin +5K Credit" })
-                            }).then((r) => r.json()).catch(() => null);
-                            bridgeRef.current?.publishRemoteGrant(5000, 0, "Admin MongoDB Gift +5,000 Coins!", pl.playerId, res?.grant?.grantId || "");
-                            refreshFromMongo();
-                            notify(`🪙 Credited +5,000 Coins to ${pl.name} (Durable MongoDB Queue)!`);
+                            setBusyKey(`5K_${pl.playerId}`);
+                            try {
+                              const res = await adminFetchJson("/api/players", {
+                                method: "PATCH",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({ playerId: pl.playerId, coinsDelta: 5000, reason: "Admin +5K Credit" })
+                              });
+                              if (!res?.ok) {
+                                notify(`⚠️ ${res?.error || "Credit failed"}`);
+                                return;
+                              }
+                              bridgeRef.current?.publishRemoteGrant(5000, 0, "Admin MongoDB Gift +5,000 Coins!", pl.playerId, res?.grant?.grantId || "");
+                              refreshFromMongo();
+                              notify(`🪙 Credited +5,000 Coins to ${pl.name}!`);
+                            } finally {
+                              setBusyKey("");
+                            }
                           }}
-                          className="px-2.5 py-1.5 rounded-lg bg-green-700 text-xs font-black"
+                          className="px-2.5 py-1.5 rounded-lg bg-green-700 text-xs font-black disabled:opacity-50"
                         >+5K 🪙</button>
                         <button
+                          disabled={busyKey === `PASS_${pl.playerId}`}
                           onClick={async () => {
                             const tempPass = window.prompt(`Enter new temporary password for ${pl.name} (4+ chars):`, "1234");
                             if (!tempPass || tempPass.trim().length < 4) return;
-                            const res = await fetch("/api/auth", {
-                              method: "POST",
-                              headers: { "Content-Type": "application/json" },
-                              body: JSON.stringify({ action: "ADMIN_RESET_PASSWORD", playerId: pl.playerId, newPassword: tempPass.trim() })
-                            }).then((r) => r.json()).catch(() => null);
-                            if (res?.ok) notify(`🔑 Password reset for ${pl.name} → "${tempPass.trim()}"`);
-                            else notify(`⚠️ ${res?.error || "Reset failed"}`);
+                            setBusyKey(`PASS_${pl.playerId}`);
+                            try {
+                              const res = await adminFetchJson("/api/auth", {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({ action: "ADMIN_RESET_PASSWORD", playerId: pl.playerId, newPassword: tempPass.trim() })
+                              });
+                              if (res?.ok) notify(`🔑 Password reset for ${pl.name} → "${tempPass.trim()}"`);
+                              else notify(`⚠️ ${res?.error || "Reset failed"}`);
+                            } finally {
+                              setBusyKey("");
+                            }
                           }}
-                          className="px-2.5 py-1.5 rounded-lg bg-amber-600 text-xs font-black"
+                          className="px-2.5 py-1.5 rounded-lg bg-amber-600 text-xs font-black disabled:opacity-50"
                         >🔑 Pass</button>
                         <button
+                          disabled={busyKey === `BAN_${pl.playerId}`}
                           onClick={async () => {
-                            await fetch("/api/players", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ playerId: pl.playerId, banned: !pl.banned }) });
-                            refreshFromMongo();
-                            notify(`${pl.banned ? "Unbanned" : "Banned"} ${pl.name} in MongoDB!`);
+                            setBusyKey(`BAN_${pl.playerId}`);
+                            try {
+                              const res = await adminFetchJson("/api/players", {
+                                method: "PATCH",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({ playerId: pl.playerId, banned: !pl.banned })
+                              });
+                              if (!res?.ok) {
+                                notify(`⚠️ ${res?.error || "Update failed"}`);
+                                return;
+                              }
+                              refreshFromMongo();
+                              notify(`${pl.banned ? "Unbanned" : "Banned"} ${pl.name} in MongoDB!`);
+                            } finally {
+                              setBusyKey("");
+                            }
                           }}
-                          className={`px-2.5 py-1.5 rounded-lg text-xs font-black ${pl.banned ? "bg-emerald-700" : "bg-red-700"}`}
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-black disabled:opacity-50 ${pl.banned ? "bg-emerald-700" : "bg-red-700"}`}
                         >{pl.banned ? "UNBAN" : "BAN"}</button>
                       </div>
                     </div>
@@ -883,50 +1028,52 @@ export default function AdminDashboard() {
             </SectionCard>
 
             <SectionCard title="👥 Quick Username Ban / Unban List">
-            <div className="flex gap-2">
-              <input value={banName} onChange={(e) => setBanName(e.target.value)} placeholder="Username to Ban" className="flex-1 bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-sm" />
-              <button
-                onClick={() => {
-                  if (!banName.trim()) return;
-                  pushUpdate("BAN_USER", banName.trim(), (c) => ({ ...c, bannedUsernames: [...new Set([...c.bannedUsernames, banName.trim()])] }));
-                  setBanName("");
-                }}
-                className="px-4 py-2 rounded-xl bg-red-600 font-black text-xs"
-              >
-                🚫 BAN
-              </button>
-            </div>
-            <div className="flex flex-wrap gap-2 mt-2">
-              {(config.bannedUsernames || []).map((u) => (
+              <div className="flex gap-2">
+                <input value={banName} onChange={(e) => setBanName(e.target.value)} placeholder="Username to Ban" className="flex-1 bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-sm" />
                 <button
-                  key={u}
-                  onClick={() => pushUpdate("UNBAN_USER", u, (c) => ({ ...c, bannedUsernames: c.bannedUsernames.filter((x) => x !== u) }))}
-                  className="px-3 py-1 rounded-lg bg-red-900/80 border border-red-400 text-xs font-bold"
+                  onClick={() => {
+                    if (!banName.trim()) return;
+                    pushUpdate("BAN_USER", banName.trim(), (c) => ({ ...c, bannedUsernames: [...new Set([...c.bannedUsernames, banName.trim()])] }));
+                    setBanName("");
+                  }}
+                  className="px-4 py-2 rounded-xl bg-red-600 font-black text-xs"
                 >
-                  🚫 {u} (Tap to Unban)
+                  🚫 BAN
                 </button>
-              ))}
-            </div>
-          </SectionCard>
+              </div>
+              <div className="flex flex-wrap gap-2 mt-2">
+                {(config.bannedUsernames || []).map((u) => (
+                  <button
+                    key={u}
+                    onClick={() => pushUpdate("UNBAN_USER", u, (c) => ({ ...c, bannedUsernames: c.bannedUsernames.filter((x) => x !== u) }))}
+                    className="px-3 py-1 rounded-lg bg-red-900/80 border border-red-400 text-xs font-bold"
+                  >
+                    🚫 {u} (Tap to Unban)
+                  </button>
+                ))}
+              </div>
+            </SectionCard>
           </>
         )}
 
         {activeTab === "audit" && (
           <>
-            <SectionCard title="🔐 Update Super Admin PIN (Syncs to Android & Web)">
+            <SectionCard title="🔐 Update Super Admin PIN (4-8 Digits — Stored Securely on Server)">
               <div className="flex gap-2">
                 <input
                   value={newPin}
-                  maxLength={4}
+                  maxLength={8}
                   onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ""))}
-                  placeholder="New 4-Digit PIN"
+                  placeholder="New 4-8 Digit PIN"
                   className="flex-1 bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-sm"
                 />
                 <button
                   onClick={() => {
-                    if (newPin.length === 4) {
+                    if (newPin.length >= 4 && newPin.length <= 8) {
                       pushUpdate("CHANGE_PIN", "Updated Admin PIN", { adminPin: newPin });
                       setNewPin("");
+                    } else {
+                      notify("⚠️ PIN must be 4 to 8 digits");
                     }
                   }}
                   className="px-4 py-2 rounded-xl bg-green-600 font-black text-xs"
@@ -953,7 +1100,6 @@ export default function AdminDashboard() {
         )}
       </main>
 
-      {/* User-Wise Full 5-Bucket Wallet Editor Modal (Diamonds, Coins, Real Money Deposit, Real Cash Winnings, Bonus) */}
       <UserWalletEditModal
         player={editingPlayer}
         onClose={() => setEditingPlayer(null)}

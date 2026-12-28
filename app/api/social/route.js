@@ -1,4 +1,5 @@
-import { getDb, jsonOk, jsonErr, CORS_HEADERS } from "../../../lib/mongodb";
+import { getDb, jsonOk, jsonErr, CORS_HEADERS, asSafeString } from "../../../lib/mongodb";
+import { verifyPlayerAccess } from "../../../lib/auth-token";
 
 export async function OPTIONS() {
   return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -11,30 +12,30 @@ function makePairKey(a, b) {
 export async function GET(req) {
   try {
     const { searchParams } = new URL(req.url);
-    const playerId = (searchParams.get("playerId") || "").trim();
-    const peerId = (searchParams.get("peerId") || "").trim();
-    const search = (searchParams.get("search") || "").trim();
+    const playerId = asSafeString(searchParams.get("playerId"), 128);
+    const peerId = asSafeString(searchParams.get("peerId"), 128);
+    const search = asSafeString(searchParams.get("search"), 64);
 
     if (!playerId) return jsonErr("playerId required", 400);
     const db = await getDb();
-    const nowMs = Date.now();
+    const access = await verifyPlayerAccess(req, playerId, db);
+    if (!access.ok) return access.response;
 
-    // Update caller's online heartbeat
+    const nowMs = Date.now();
     await db.collection("players").updateOne({ playerId }, { $set: { lastActiveAt: new Date() } });
 
-    // If fetching chat thread with a specific friend
+    // Fetch MOST RECENT 80 DM messages (sort -1 then reverse!) so chat NEVER freezes past 80 msgs!
     if (peerId) {
       const pairKey = makePairKey(playerId, peerId);
-      const messages = await db
+      const latest = await db
         .collection("chat_messages")
         .find({ pairKey })
-        .sort({ createdAt: 1 })
+        .sort({ createdAt: -1 })
         .limit(80)
         .toArray();
-      return jsonOk({ ok: true, pairKey, messages });
+      return jsonOk({ ok: true, pairKey, messages: latest.reverse() });
     }
 
-    // Load friendships involving caller
     const links = await db
       .collection("friendships")
       .find({ $or: [{ fromId: playerId }, { toId: playerId }] })
@@ -42,11 +43,13 @@ export async function GET(req) {
       .limit(100)
       .toArray();
 
-    const peerIds = Array.from(
-      new Set(links.map((l) => (l.fromId === playerId ? l.toId : l.fromId)))
-    );
+    const peerIds = Array.from(new Set(links.map((l) => (l.fromId === playerId ? l.toId : l.fromId))));
     const peerDocs = peerIds.length
-      ? await db.collection("players").find({ playerId: { $in: peerIds } }).toArray()
+      ? await db
+          .collection("players")
+          .find({ playerId: { $in: peerIds } })
+          .project({ playerId: 1, userCode: 1, name: 1, equippedAvatarId: 1, level: 1, lastActiveAt: 1, updatedAt: 1 })
+          .toArray()
       : [];
     const peerMap = new Map(peerDocs.map((p) => [p.playerId, p]));
 
@@ -75,7 +78,7 @@ export async function GET(req) {
       else if (l.status === "PENDING" && l.fromId === playerId) outgoingRequests.push(item);
     }
 
-    // Real MongoDB Player Search (by User ID `LC-XXXXX`, Name, or playerId)
+    // Real MongoDB Player Search (by Name or LC-XXXXX User Code — never exposes banned players)
     let searchResults = [];
     if (search.length >= 2) {
       const rx = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
@@ -83,14 +86,16 @@ export async function GET(req) {
         .collection("players")
         .find({
           playerId: { $ne: playerId },
-          $or: [{ name: rx }, { userCode: rx }, { playerId: rx }]
+          banned: { $ne: true },
+          $or: [{ name: rx }, { userCode: rx }]
         })
+        .project({ playerId: 1, userCode: 1, name: 1, level: 1, gamesWon: 1, lastActiveAt: 1, updatedAt: 1 })
         .limit(15)
         .toArray();
       searchResults = found.map((p) => ({
         playerId: p.playerId,
         userCode: p.userCode || "",
-        name: p.name || p.playerId,
+        name: p.name || "Player",
         level: Number(p.level || 1),
         gamesWon: Number(p.gamesWon || 0),
         online: nowMs - new Date(p.lastActiveAt || p.updatedAt || 0).getTime() <= 120_000
@@ -106,14 +111,17 @@ export async function GET(req) {
 export async function POST(req) {
   try {
     const body = await req.json();
-    const action = (body.action || "").toUpperCase();
+    const action = asSafeString(body.action, 24).toUpperCase();
     const db = await getDb();
     const now = new Date();
 
     if (action === "SEND_REQUEST") {
-      const fromId = (body.fromId || "").trim();
-      const targetQuery = (body.target || body.toId || "").trim();
+      const fromId = asSafeString(body.fromId, 128);
+      const targetQuery = asSafeString(body.target || body.toId, 128);
       if (!fromId || !targetQuery) return jsonErr("fromId and target required", 400);
+
+      const access = await verifyPlayerAccess(req, fromId, db);
+      if (!access.ok) return access.response;
 
       const target = await db.collection("players").findOne({
         $or: [
@@ -128,6 +136,15 @@ export async function POST(req) {
       const pairKey = makePairKey(fromId, target.playerId);
       const existing = await db.collection("friendships").findOne({ pairKey });
       if (existing?.status === "ACCEPTED") return jsonOk({ ok: true, message: `Already friends with ${target.name}!` });
+
+      // Fix: if target ALREADY sent a pending request to caller, auto-accept it!
+      if (existing?.status === "PENDING" && existing.fromId === target.playerId && existing.toId === fromId) {
+        await db.collection("friendships").updateOne(
+          { pairKey },
+          { $set: { status: "ACCEPTED", lastMessage: "You are now friends! Tap to chat or invite 🎲", updatedAt: now } }
+        );
+        return jsonOk({ ok: true, status: "ACCEPTED", message: `You and ${target.name} are now friends!` });
+      }
 
       await db.collection("friendships").updateOne(
         { pairKey },
@@ -148,17 +165,26 @@ export async function POST(req) {
     }
 
     if (action === "SEND_MESSAGE") {
-      const fromId = (body.fromId || "").trim();
-      const fromName = (body.fromName || fromId).trim();
-      const toId = (body.toId || "").trim();
-      const text = (body.text || "").trim();
-      const inviteRoomCode = (body.inviteRoomCode || "").trim().toUpperCase();
-      const inviteModeLabel = (body.inviteModeLabel || "").trim();
+      const fromId = asSafeString(body.fromId, 128);
+      const fromName = asSafeString(body.fromName || fromId, 64);
+      const toId = asSafeString(body.toId, 128);
+      const text = asSafeString(body.text, 400);
+      const inviteRoomCode = asSafeString(body.inviteRoomCode, 32).toUpperCase();
+      const inviteModeLabel = asSafeString(body.inviteModeLabel, 48);
 
       if (!fromId || !toId || (!text && !inviteRoomCode)) {
         return jsonErr("fromId, toId, and text/invite required", 400);
       }
+      const access = await verifyPlayerAccess(req, fromId, db);
+      if (!access.ok) return access.response;
+
+      const senderDoc = await db.collection("players").findOne({ playerId: fromId });
+      if (senderDoc?.muted || senderDoc?.banned) return jsonErr("Messaging is disabled for your account", 403);
+
       const pairKey = makePairKey(fromId, toId);
+      const link = await db.collection("friendships").findOne({ pairKey, status: "ACCEPTED" });
+      if (!link) return jsonErr("You can only message accepted friends", 403);
+
       const msgDoc = {
         msgId: "MSG" + Date.now() + "_" + Math.floor(100 + Math.random() * 899),
         pairKey,
@@ -187,20 +213,26 @@ export async function POST(req) {
 export async function PATCH(req) {
   try {
     const body = await req.json();
-    const action = (body.action || "").toUpperCase();
-    const playerId = (body.playerId || "").trim();
-    const peerId = (body.peerId || "").trim();
+    const action = asSafeString(body.action, 24).toUpperCase();
+    const playerId = asSafeString(body.playerId, 128);
+    const peerId = asSafeString(body.peerId, 128);
     if (!playerId || !peerId) return jsonErr("playerId and peerId required", 400);
 
     const db = await getDb();
+    const access = await verifyPlayerAccess(req, playerId, db);
+    if (!access.ok) return access.response;
+
     const pairKey = makePairKey(playerId, peerId);
     const now = new Date();
 
     if (action === "ACCEPT_REQUEST") {
-      await db.collection("friendships").updateOne(
-        { pairKey },
-        { $set: { status: "ACCEPTED", lastMessage: "You are now friends! Tap to chat or invite 🎲", updatedAt: now } }
+      // ONLY the recipient (toId === playerId) of a PENDING request can accept it!
+      const updated = await db.collection("friendships").findOneAndUpdate(
+        { pairKey, toId: playerId, status: "PENDING" },
+        { $set: { status: "ACCEPTED", lastMessage: "You are now friends! Tap to chat or invite 🎲", updatedAt: now } },
+        { returnDocument: "after" }
       );
+      if (!updated) return jsonErr("No pending incoming friend request found to accept", 404);
       return jsonOk({ ok: true, status: "ACCEPTED" });
     }
     if (action === "REJECT_REQUEST" || action === "REMOVE_FRIEND") {

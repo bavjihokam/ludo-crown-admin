@@ -1,12 +1,16 @@
-import { getDb, jsonOk, jsonErr, CORS_HEADERS } from "../../../../lib/mongodb";
+import { getDb, jsonOk, jsonErr, CORS_HEADERS, asSafeString } from "../../../../lib/mongodb";
+import { requireAdmin } from "../../../../lib/auth-token";
 
 export async function OPTIONS() {
   return new Response(null, { status: 204, headers: CORS_HEADERS });
 }
 
-export async function GET() {
+export async function GET(req) {
   try {
     const db = await getDb();
+    const denied = await requireAdmin(req, db);
+    if (denied) return denied;
+
     const logs = await db
       .collection("audit_logs")
       .find({})
@@ -21,12 +25,15 @@ export async function GET() {
 
 export async function POST(req) {
   try {
-    const body = await req.json();
     const db = await getDb();
+    const denied = await requireAdmin(req, db);
+    if (denied) return denied;
+
+    const body = await req.json();
     const entry = {
-      source: body.source || "WEB_ADMIN",
-      action: body.action || "ADMIN_ACTION",
-      details: body.details || "",
+      source: asSafeString(body.source, 32) || "WEB_ADMIN",
+      action: asSafeString(body.action, 64) || "ADMIN_ACTION",
+      details: asSafeString(body.details, 300),
       createdAt: new Date()
     };
     await db.collection("audit_logs").insertOne(entry);

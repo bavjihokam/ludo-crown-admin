@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { adminFetchJson } from "../lib/admin-fetch";
 
 export default function UserWalletEditModal({
   player,
@@ -63,53 +64,95 @@ export default function UserWalletEditModal({
   }
 
   function applyQuickPreset(field, amount) {
-    if (editMode === "SET") {
-      if (field === "coins") setCoinsInput(String(Math.max(0, (Number(coinsInput) || 0) + amount)));
-      if (field === "diamonds") setDiamondsInput(String(Math.max(0, (Number(diamondsInput) || 0) + amount)));
-      if (field === "deposit") setDepositInput(String(Math.max(0, (Number(depositInput) || 0) + amount)));
-      if (field === "winnings") setWinningsInput(String(Math.max(0, (Number(winningsInput) || 0) + amount)));
-      if (field === "bonus") setBonusInput(String(Math.max(0, (Number(bonusInput) || 0) + amount)));
-    } else {
-      if (field === "coins") setCoinsInput(String((Number(coinsInput) || 0) + amount));
-      if (field === "diamonds") setDiamondsInput(String((Number(diamondsInput) || 0) + amount));
-      if (field === "deposit") setDepositInput(String((Number(depositInput) || 0) + amount));
-      if (field === "winnings") setWinningsInput(String((Number(winningsInput) || 0) + amount));
-      if (field === "bonus") setBonusInput(String((Number(bonusInput) || 0) + amount));
+    const nextVal = (curStr) => String(Math.max(0, (Number(curStr) || 0) + amount));
+    if (field === "coins") setCoinsInput(nextVal(coinsInput));
+    if (field === "diamonds") setDiamondsInput(nextVal(diamondsInput));
+    if (field === "deposit") setDepositInput(nextVal(depositInput));
+    if (field === "winnings") setWinningsInput(nextVal(winningsInput));
+    if (field === "bonus") setBonusInput(nextVal(bonusInput));
+  }
+
+  function parseNonNeg(raw, label) {
+    const s = String(raw ?? "").trim();
+    if (s === "") {
+      onNotify?.(`⚠️ ${label} cannot be blank (enter 0 explicitly to reset to zero)`);
+      return null;
     }
+    const n = Number(s);
+    if (!Number.isFinite(n) || n < 0) {
+      onNotify?.(`⚠️ Enter a valid non-negative number for ${label}`);
+      return null;
+    }
+    return n;
   }
 
   async function submitWalletUpdate(sign = 1) {
+    if (saving) return;
+
+    const payload = {
+      playerId: player.playerId,
+      mode: editMode,
+      reason: reason.trim() || "Admin User-Wise Wallet Update",
+      source: "WEB_ADMIN"
+    };
+
+    if (kycStatus !== (player.kycStatus || "UNVERIFIED")) payload.kycStatus = kycStatus;
+    if (noAds !== Boolean(player.noAds)) payload.noAds = noAds;
+    if (kingPassActive !== Boolean(player.kingPassActive)) payload.kingPassActive = kingPassActive;
+
+    if (editMode === "SET") {
+      const cVal = parseNonNeg(coinsInput, "Coins");
+      const dVal = parseNonNeg(diamondsInput, "Diamonds");
+      const depVal = parseNonNeg(depositInput, "Deposit ₹");
+      const winVal = parseNonNeg(winningsInput, "Real Cash ₹");
+      const bonVal = parseNonNeg(bonusInput, "Bonus Cash ₹");
+      if (cVal === null || dVal === null || depVal === null || winVal === null || bonVal === null) return;
+
+      // ONLY include fields that actually changed so toggling KYC/VIP never rolls back live balances!
+      if (Math.round(cVal) !== curCoins) payload.setCoins = Math.round(cVal);
+      if (Math.round(dVal) !== curDiamonds) payload.setDiamonds = Math.round(dVal);
+      if (Math.round(depVal * 100) / 100 !== Math.round(curDep * 100) / 100) payload.setCashDeposit = depVal;
+      if (Math.round(winVal * 100) / 100 !== Math.round(curWin * 100) / 100) payload.setCashWinnings = winVal;
+      if (Math.round(bonVal * 100) / 100 !== Math.round(curBon * 100) / 100) payload.setCashBonus = bonVal;
+
+      const hasChange =
+        payload.setCoins !== undefined ||
+        payload.setDiamonds !== undefined ||
+        payload.setCashDeposit !== undefined ||
+        payload.setCashWinnings !== undefined ||
+        payload.setCashBonus !== undefined ||
+        payload.kycStatus !== undefined ||
+        payload.noAds !== undefined ||
+        payload.kingPassActive !== undefined;
+      if (!hasChange) {
+        onNotify?.("ℹ️ No changes detected.");
+        return;
+      }
+    } else {
+      // Always take Math.abs() so typing "-500" + clicking Deduct NEVER double-negates into +500!
+      const cAmt = Math.abs(Math.round(Number(coinsInput) || 0));
+      const dAmt = Math.abs(Math.round(Number(diamondsInput) || 0));
+      const depAmt = Math.abs(Number(depositInput) || 0);
+      const winAmt = Math.abs(Number(winningsInput) || 0);
+      const bonAmt = Math.abs(Number(bonusInput) || 0);
+      if (!cAmt && !dAmt && !depAmt && !winAmt && !bonAmt && payload.kycStatus === undefined && payload.noAds === undefined && payload.kingPassActive === undefined) {
+        onNotify?.("⚠️ Enter an amount > 0 to credit or deduct.");
+        return;
+      }
+      payload.coinsDelta = cAmt * sign;
+      payload.diamondsDelta = dAmt * sign;
+      payload.cashDepositDelta = depAmt * sign;
+      payload.cashWinningsDelta = winAmt * sign;
+      payload.cashBonusDelta = bonAmt * sign;
+    }
+
     setSaving(true);
     try {
-      const payload = {
-        playerId: player.playerId,
-        mode: editMode,
-        kycStatus,
-        noAds,
-        kingPassActive,
-        reason: reason.trim() || "Admin User-Wise Wallet Update",
-        source: "WEB_ADMIN"
-      };
-
-      if (editMode === "SET") {
-        payload.setCoins = Math.max(0, Math.round(Number(coinsInput) || 0));
-        payload.setDiamonds = Math.max(0, Math.round(Number(diamondsInput) || 0));
-        payload.setCashDeposit = Math.max(0, Number(depositInput) || 0);
-        payload.setCashWinnings = Math.max(0, Number(winningsInput) || 0);
-        payload.setCashBonus = Math.max(0, Number(bonusInput) || 0);
-      } else {
-        payload.coinsDelta = Math.round((Number(coinsInput) || 0) * sign);
-        payload.diamondsDelta = Math.round((Number(diamondsInput) || 0) * sign);
-        payload.cashDepositDelta = (Number(depositInput) || 0) * sign;
-        payload.cashWinningsDelta = (Number(winningsInput) || 0) * sign;
-        payload.cashBonusDelta = (Number(bonusInput) || 0) * sign;
-      }
-
-      const res = await fetch("/api/players", {
+      const res = await adminFetchJson("/api/players", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
-      }).then((r) => r.json());
+      });
 
       if (!res?.ok) {
         onNotify?.(`⚠️ ${res?.error || "Failed to update user wallet"}`);
@@ -118,7 +161,6 @@ export default function UserWalletEditModal({
 
       const updated = res.player || player;
       const summary = `🪙${updated.coins} • 💎${updated.diamonds} • Dep ₹${updated.cashDeposit} • Cash ₹${updated.cashWinnings} • Bon ₹${updated.cashBonus}`;
-      // Push live MQTT sync so player's Android phone immediately refreshes all 5 buckets!
       onPublishCashSync?.(player.playerId, `💼 Admin Updated Wallet: ${summary}`);
       if (res.grant && editMode === "DELTA") {
         onPublishGrant?.(
@@ -132,8 +174,6 @@ export default function UserWalletEditModal({
       onNotify?.(`✅ Updated ${player.name}: ${summary}`);
       onSaved?.(updated);
       onClose?.();
-    } catch (e) {
-      onNotify?.(`⚠️ Network error: ${e.message}`);
     } finally {
       setSaving(false);
     }
@@ -142,7 +182,6 @@ export default function UserWalletEditModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3">
       <div className="w-full max-w-2xl max-h-[92vh] overflow-y-auto rounded-2xl bg-royal-800 border-2 border-royal-gold shadow-2xl p-4 sm:p-5 space-y-4">
-        {/* Header */}
         <div className="flex items-start justify-between gap-2 border-b border-blue-800 pb-3">
           <div>
             <h3 className="text-base font-black text-royal-gold">
@@ -162,7 +201,6 @@ export default function UserWalletEditModal({
           </button>
         </div>
 
-        {/* Live 5-Bucket Summary */}
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
           <StatPill label="Coins" value={`🪙 ${curCoins.toLocaleString()}`} color="text-yellow-300" />
           <StatPill label="Diamonds" value={`💎 ${curDiamonds.toLocaleString()}`} color="text-cyan-300" />
@@ -171,7 +209,6 @@ export default function UserWalletEditModal({
           <StatPill label="Bonus Cash" value={`🎁 ₹${curBon}`} color="text-amber-300" />
         </div>
 
-        {/* Mode Switcher */}
         <div className="grid grid-cols-2 gap-2">
           <button
             onClick={() => switchMode("SET")}
@@ -195,7 +232,6 @@ export default function UserWalletEditModal({
           </button>
         </div>
 
-        {/* Quick Preset Chips */}
         <div className="flex flex-wrap gap-1.5 items-center">
           <span className="text-[11px] font-bold text-blue-300 mr-1">Quick Add:</span>
           {[
@@ -219,38 +255,37 @@ export default function UserWalletEditModal({
           ))}
         </div>
 
-        {/* 5 Currency Inputs */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <FieldBox
-            label={editMode === "SET" ? "💎 Diamonds (Exact Balance)" : "💎 Diamonds (Amount to +/-)"}
+            label={editMode === "SET" ? "💎 Diamonds (Exact Balance)" : "💎 Diamonds (Positive Amount)"}
             value={diamondsInput}
             onChange={setDiamondsInput}
             accent="border-cyan-500/70"
             hint={`Current: ${curDiamonds} 💎`}
           />
           <FieldBox
-            label={editMode === "SET" ? "🪙 Coins (Exact Balance)" : "🪙 Coins (Amount to +/-)"}
+            label={editMode === "SET" ? "🪙 Coins (Exact Balance)" : "🪙 Coins (Positive Amount)"}
             value={coinsInput}
             onChange={setCoinsInput}
             accent="border-yellow-500/70"
             hint={`Current: ${curCoins.toLocaleString()} 🪙`}
           />
           <FieldBox
-            label={editMode === "SET" ? "💵 Real Money / Deposit ₹ (Exact)" : "💵 Real Money / Deposit ₹ (+/-)"}
+            label={editMode === "SET" ? "💵 Real Money / Deposit ₹ (Exact)" : "💵 Real Money / Deposit ₹"}
             value={depositInput}
             onChange={setDepositInput}
             accent="border-emerald-500/70"
             hint={`Playable Deposit • Current: ₹${curDep}`}
           />
           <FieldBox
-            label={editMode === "SET" ? "🏆 Real Cash / Winnings ₹ (Exact)" : "🏆 Real Cash / Winnings ₹ (+/-)"}
+            label={editMode === "SET" ? "🏆 Real Cash / Winnings ₹ (Exact)" : "🏆 Real Cash / Winnings ₹"}
             value={winningsInput}
             onChange={setWinningsInput}
             accent="border-green-400/80"
             hint={`Withdrawable Real Cash • Current: ₹${curWin}`}
           />
           <FieldBox
-            label={editMode === "SET" ? "🎁 Bonus Cash ₹ (Exact)" : "🎁 Bonus Cash ₹ (+/-)"}
+            label={editMode === "SET" ? "🎁 Bonus Cash ₹ (Exact)" : "🎁 Bonus Cash ₹"}
             value={bonusInput}
             onChange={setBonusInput}
             accent="border-amber-400/70"
@@ -281,7 +316,6 @@ export default function UserWalletEditModal({
           </div>
         </div>
 
-        {/* Audit Note */}
         <div>
           <label className="text-[11px] font-bold text-blue-200">📝 Reason / Passbook Audit Note</label>
           <input
@@ -292,7 +326,6 @@ export default function UserWalletEditModal({
           />
         </div>
 
-        {/* Action Buttons */}
         {editMode === "SET" ? (
           <button
             disabled={saving}
@@ -339,6 +372,7 @@ function FieldBox({ label, value, onChange, accent, hint }) {
       <label className="text-[11px] font-black text-white">{label}</label>
       <input
         type="number"
+        min="0"
         step="any"
         value={value}
         onChange={(e) => onChange(e.target.value)}

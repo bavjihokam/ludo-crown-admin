@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { adminFetchJson } from "../lib/admin-fetch";
 
 export default function RmgAdminPanel({
   config,
@@ -18,8 +19,8 @@ export default function RmgAdminPanel({
   const [kycs, setKycs] = useState([]);
   const [ledger, setLedger] = useState({ kpis: {}, transactions: [], cashBets: [] });
   const [loading, setLoading] = useState(false);
+  const [busyKey, setBusyKey] = useState("");
 
-  // Local editable RMG config inputs
   const [upiId, setUpiId] = useState(config.adminUpiId || "ludocrown@upi");
   const [upiName, setUpiName] = useState(config.adminUpiName || "Ludo Crown Official");
   const [minDep, setMinDep] = useState(String(config.minDepositInr ?? 50));
@@ -28,7 +29,6 @@ export default function RmgAdminPanel({
   const [maxWdr, setMaxWdr] = useState(String(config.maxWithdrawInr ?? 25000));
   const [refBonus, setRefBonus] = useState(String(config.referralBonusInr ?? 25));
 
-  // Direct INR adjustment form
   const [adjPlayerId, setAdjPlayerId] = useState("");
   const [adjAmount, setAdjAmount] = useState("500");
   const [adjBucket, setAdjBucket] = useState("DEPOSIT");
@@ -43,16 +43,24 @@ export default function RmgAdminPanel({
     setMinWdr(String(config.minWithdrawInr ?? 100));
     setMaxWdr(String(config.maxWithdrawInr ?? 25000));
     setRefBonus(String(config.referralBonusInr ?? 25));
-  }, [config.adminUpiId, config.adminUpiName, config.minDepositInr, config.minWithdrawInr, config.referralBonusInr]);
+  }, [
+    config.adminUpiId,
+    config.adminUpiName,
+    config.minDepositInr,
+    config.maxDepositInr,
+    config.minWithdrawInr,
+    config.maxWithdrawInr,
+    config.referralBonusInr
+  ]);
 
   async function refreshAll() {
     setLoading(true);
     try {
       const [dRes, wRes, kRes, lRes] = await Promise.all([
-        fetch("/api/rmg/deposits").then((r) => r.json()).catch(() => null),
-        fetch("/api/rmg/withdrawals").then((r) => r.json()).catch(() => null),
-        fetch("/api/rmg/kyc").then((r) => r.json()).catch(() => null),
-        fetch("/api/rmg/ledger").then((r) => r.json()).catch(() => null)
+        adminFetchJson("/api/rmg/deposits"),
+        adminFetchJson("/api/rmg/withdrawals"),
+        adminFetchJson("/api/rmg/kyc"),
+        adminFetchJson("/api/rmg/ledger")
       ]);
       if (dRes?.ok) setDeposits(dRes.deposits || []);
       if (wRes?.ok) setWithdrawals(wRes.withdrawals || []);
@@ -76,92 +84,123 @@ export default function RmgAdminPanel({
   }, [dbPlayers, adjPlayerId]);
 
   async function handleDepositAction(dep, action) {
-    const res = await fetch("/api/rmg/deposits", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        reqId: dep.reqId,
-        action,
-        adminNote: action === "APPROVE" ? "Verified by Super Admin" : "UTR not matched",
-        source: "WEB_ADMIN"
-      })
-    }).then((r) => r.json());
-    if (res.ok) {
-      onPublishCashSync?.(
-        dep.playerId,
-        action === "APPROVE"
-          ? `✅ Deposit ₹${dep.amountInr} Approved & Credited!`
-          : `❌ Deposit ₹${dep.amountInr} Rejected`
-      );
-      onNotify?.(`${action === "APPROVE" ? "✅ Approved" : "❌ Rejected"} Deposit ₹${dep.amountInr} for ${dep.playerName}`);
-      refreshAll();
-      onRefreshParent?.();
-    } else {
-      onNotify?.(`⚠️ ${res.error || "Failed"}`);
+    const key = `DEP_${dep.reqId}`;
+    if (busyKey === key) return;
+    setBusyKey(key);
+    try {
+      const res = await adminFetchJson("/api/rmg/deposits", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          reqId: dep.reqId,
+          action,
+          adminNote: action === "APPROVE" ? "Verified by Super Admin" : "UTR not matched",
+          source: "WEB_ADMIN"
+        })
+      });
+      if (res.ok) {
+        onPublishCashSync?.(
+          dep.playerId,
+          action === "APPROVE"
+            ? `✅ Deposit ₹${dep.amountInr} Approved & Credited!`
+            : `❌ Deposit ₹${dep.amountInr} Rejected`
+        );
+        onNotify?.(`${action === "APPROVE" ? "✅ Approved" : "❌ Rejected"} Deposit ₹${dep.amountInr} for ${dep.playerName}`);
+        refreshAll();
+        onRefreshParent?.();
+      } else {
+        onNotify?.(`⚠️ ${res.error || "Failed"}`);
+      }
+    } finally {
+      setBusyKey("");
     }
   }
 
   async function handleWithdrawAction(wdr, action) {
-    const utr = payoutUtrMap[wdr.reqId] || ("UPI" + Date.now().toString().slice(-8));
-    const res = await fetch("/api/rmg/withdrawals", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        reqId: wdr.reqId,
-        action,
-        payoutUtr: action === "APPROVE" ? utr : "",
-        adminNote: action === "APPROVE" ? "Paid to player account" : "Rejected & refunded to Winnings",
-        source: "WEB_ADMIN"
-      })
-    }).then((r) => r.json());
-    if (res.ok) {
-      onPublishCashSync?.(
-        wdr.playerId,
-        action === "APPROVE"
-          ? `💸 Withdrawal ₹${wdr.amountInr} Paid! UTR: ${utr}`
-          : `↩️ Withdrawal ₹${wdr.amountInr} Rejected & Refunded to Winnings`
-      );
-      onNotify?.(`${action === "APPROVE" ? "💸 Paid" : "↩️ Refunded"} Withdrawal ₹${wdr.amountInr}`);
-      refreshAll();
-      onRefreshParent?.();
-    } else {
-      onNotify?.(`⚠️ ${res.error || "Failed"}`);
+    const key = `WDR_${wdr.reqId}`;
+    if (busyKey === key) return;
+    setBusyKey(key);
+    try {
+      const utr = payoutUtrMap[wdr.reqId] || ("UPI" + Date.now().toString().slice(-8));
+      const res = await adminFetchJson("/api/rmg/withdrawals", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          reqId: wdr.reqId,
+          action,
+          payoutUtr: action === "APPROVE" ? utr : "",
+          adminNote: action === "APPROVE" ? "Paid to player account" : "Rejected & refunded to Winnings",
+          source: "WEB_ADMIN"
+        })
+      });
+      if (res.ok) {
+        onPublishCashSync?.(
+          wdr.playerId,
+          action === "APPROVE"
+            ? `💸 Withdrawal ₹${wdr.amountInr} Paid! UTR: ${utr}`
+            : `↩️ Withdrawal ₹${wdr.amountInr} Rejected & Refunded to Winnings`
+        );
+        onNotify?.(`${action === "APPROVE" ? "💸 Paid" : "↩️ Refunded"} Withdrawal ₹${wdr.amountInr}`);
+        refreshAll();
+        onRefreshParent?.();
+      } else {
+        onNotify?.(`⚠️ ${res.error || "Failed"}`);
+      }
+    } finally {
+      setBusyKey("");
     }
   }
 
   async function handleKycAction(kyc, action) {
-    const res = await fetch("/api/rmg/kyc", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        playerId: kyc.playerId,
-        action,
-        adminNote: action === "VERIFY" ? "Documents verified" : "Invalid PAN/Details",
-        source: "WEB_ADMIN"
-      })
-    }).then((r) => r.json());
-    if (res.ok) {
-      onPublishCashSync?.(
-        kyc.playerId,
-        action === "VERIFY" ? "🪪 KYC Verified! Withdrawals Unlocked!" : "❌ KYC Rejected — Please re-submit"
-      );
-      onNotify?.(`🪪 KYC ${action === "VERIFY" ? "VERIFIED" : "REJECTED"} for ${kyc.playerName}`);
-      refreshAll();
-      onRefreshParent?.();
+    const key = `KYC_${kyc.playerId}`;
+    if (busyKey === key) return;
+    setBusyKey(key);
+    try {
+      const res = await adminFetchJson("/api/rmg/kyc", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          playerId: kyc.playerId,
+          action,
+          adminNote: action === "VERIFY" ? "Documents verified" : "Invalid PAN/Details",
+          source: "WEB_ADMIN"
+        })
+      });
+      if (res.ok) {
+        onPublishCashSync?.(
+          kyc.playerId,
+          action === "VERIFY" ? "🪪 KYC Verified! Withdrawals Unlocked!" : "❌ KYC Rejected — Please re-submit"
+        );
+        onNotify?.(`🪪 KYC ${action === "VERIFY" ? "VERIFIED" : "REJECTED"} for ${kyc.playerName}`);
+        refreshAll();
+        onRefreshParent?.();
+      } else {
+        onNotify?.(`⚠️ ${res.error || "KYC update failed"}`);
+      }
+    } finally {
+      setBusyKey("");
     }
   }
 
   async function handleManualCashAdjust(actionType) {
-    if (!adjPlayerId) return;
-    const rawAmt = Number(adjAmount);
-    if (Number.isNaN(rawAmt) || (actionType !== "SET" && rawAmt === 0)) return;
+    if (!adjPlayerId || busyKey === "MANUAL_ADJ") return;
+    const rawStr = String(adjAmount ?? "").trim();
+    if (rawStr === "") {
+      onNotify?.("⚠️ Enter a valid amount (use 0 explicitly if setting to zero)");
+      return;
+    }
+    const rawAmt = Number(rawStr);
+    if (!Number.isFinite(rawAmt) || rawAmt < 0 || (actionType !== "SET" && rawAmt === 0)) {
+      onNotify?.("⚠️ Enter a valid positive number");
+      return;
+    }
     const absAmt = Math.abs(rawAmt);
     const signedAmt = actionType === "DEBIT" ? -absAmt : absAmt;
 
     const payload = {
       playerId: adjPlayerId,
       mode: actionType === "SET" ? "SET" : "DELTA",
-      reason: adjReason || "Admin User-Wise Wallet Update",
+      reason: adjReason.trim() || "Admin User-Wise Wallet Update",
       source: "WEB_ADMIN"
     };
 
@@ -179,50 +218,53 @@ export default function RmgAdminPanel({
       else if (adjBucket === "COINS") payload.coinsDelta = Math.round(signedAmt);
     }
 
-    const res = await fetch("/api/players", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    }).then((r) => r.json());
-    if (res.ok) {
-      const unit = adjBucket === "DIAMONDS" ? "💎" : adjBucket === "COINS" ? "🪙" : "₹";
-      const label = actionType === "SET" ? `Set = ${unit}${absAmt}` : `${signedAmt > 0 ? "+" : "-"}${unit}${absAmt}`;
-      onPublishCashSync?.(adjPlayerId, `💼 Admin Updated ${adjBucket}: ${label}`);
-      if (res.grant && actionType !== "SET") {
-        onPublishGrant?.(res.grant.coinsDelta || 0, res.grant.diamondsDelta || 0, payload.reason, adjPlayerId, res.grant.grantId || "");
+    setBusyKey("MANUAL_ADJ");
+    try {
+      const res = await adminFetchJson("/api/players", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (res.ok) {
+        const unit = adjBucket === "DIAMONDS" ? "💎" : adjBucket === "COINS" ? "🪙" : "₹";
+        const label = actionType === "SET" ? `Set = ${unit}${absAmt}` : `${signedAmt > 0 ? "+" : "-"}${unit}${absAmt}`;
+        onPublishCashSync?.(adjPlayerId, `💼 Admin Updated ${adjBucket}: ${label}`);
+        if (res.grant && actionType !== "SET") {
+          onPublishGrant?.(res.grant.coinsDelta || 0, res.grant.diamondsDelta || 0, payload.reason, adjPlayerId, res.grant.grantId || "");
+        }
+        onNotify?.(`✅ Updated ${adjPlayerId}: ${adjBucket} ${label}`);
+        refreshAll();
+        onRefreshParent?.();
+      } else {
+        onNotify?.(`⚠️ ${res.error || "Update failed"}`);
       }
-      onNotify?.(`✅ Updated ${adjPlayerId}: ${adjBucket} ${label}`);
-      refreshAll();
-      onRefreshParent?.();
-    } else {
-      onNotify?.(`⚠️ ${res.error || "Update failed"}`);
+    } finally {
+      setBusyKey("");
     }
   }
 
   const k = ledger.kpis || {};
-  const pendingDeps = deposits.filter((d) => d.status === "PENDING");
-  const pendingWdrs = withdrawals.filter((w) => w.status === "PENDING");
-  const pendingKycs = kycs.filter((x) => x.status === "PENDING");
+  const pendingDepsCount = k.pendingDeposits ?? deposits.filter((d) => d.status === "PENDING").length;
+  const pendingWdrsCount = k.pendingWithdrawals ?? withdrawals.filter((w) => w.status === "PENDING").length;
+  const pendingKycsCount = k.pendingKyc ?? kycs.filter((x) => x.status === "PENDING").length;
 
   return (
     <div className="space-y-4">
-      {/* 6 RMG Financial KPI Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
         <MiniKpi icon="📥" label="Total Deposits" value={`₹${(k.totalDepositsInr || 0).toLocaleString()}`} tone="text-emerald-400" />
         <MiniKpi icon="📤" label="Total Paid Out" value={`₹${(k.totalWithdrawalsInr || 0).toLocaleString()}`} tone="text-amber-300" />
         <MiniKpi icon="🏦" label="Net House Rake" value={`₹${(k.totalRakeInr || 0).toLocaleString()}`} tone="text-royal-gold" />
-        <MiniKpi icon="⏳" label="Pending Deposits" value={pendingDeps.length} tone={pendingDeps.length ? "text-red-400" : "text-green-400"} />
-        <MiniKpi icon="💸" label="Pending Withdraws" value={pendingWdrs.length} tone={pendingWdrs.length ? "text-red-400" : "text-green-400"} />
-        <MiniKpi icon="🪪" label="Pending KYC" value={pendingKycs.length} tone={pendingKycs.length ? "text-amber-400" : "text-green-400"} />
+        <MiniKpi icon="⏳" label="Pending Deposits" value={pendingDepsCount} tone={pendingDepsCount ? "text-red-400" : "text-green-400"} />
+        <MiniKpi icon="💸" label="Pending Withdraws" value={pendingWdrsCount} tone={pendingWdrsCount ? "text-red-400" : "text-green-400"} />
+        <MiniKpi icon="🪪" label="Pending KYC" value={pendingKycsCount} tone={pendingKycsCount ? "text-amber-400" : "text-green-400"} />
       </div>
 
-      {/* Sub-Navigation Pills */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap gap-2">
           {[
-            ["deposits", `📥 Deposits (${pendingDeps.length})`],
-            ["withdrawals", `💸 Withdrawals (${pendingWdrs.length})`],
-            ["kyc", `🪪 KYC Queue (${pendingKycs.length})`],
+            ["deposits", `📥 Deposits (${pendingDepsCount})`],
+            ["withdrawals", `💸 Withdrawals (${pendingWdrsCount})`],
+            ["kyc", `🪪 KYC Queue (${pendingKycsCount})`],
             ["settings", "⚙️ UPI, Rake & House Control"],
             ["ledger", `📒 Bets & Passbook (${ledger.cashBets.length})`]
           ].map(([id, lbl]) => (
@@ -245,7 +287,6 @@ export default function RmgAdminPanel({
         </button>
       </div>
 
-      {/* SUB-TAB 1: DEPOSITS QUEUE */}
       {subTab === "deposits" && (
         <div className="rounded-2xl bg-royal-800/90 border border-royal-gold/60 p-4 space-y-3">
           <h3 className="text-sm font-black text-royal-gold">📥 Manual UPI Deposit Requests (Approve to Credit Player Deposit ₹)</h3>
@@ -268,14 +309,16 @@ export default function RmgAdminPanel({
                   {d.status === "PENDING" && (
                     <div className="flex gap-2">
                       <button
+                        disabled={busyKey === `DEP_${d.reqId}`}
                         onClick={() => handleDepositAction(d, "APPROVE")}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-black text-white"
+                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-black text-white disabled:opacity-50"
                       >
                         ✅ APPROVE & CREDIT ₹
                       </button>
                       <button
+                        disabled={busyKey === `DEP_${d.reqId}`}
                         onClick={() => handleDepositAction(d, "REJECT")}
-                        className="px-3 py-1.5 rounded-lg bg-red-700 hover:bg-red-600 text-xs font-black text-white"
+                        className="px-3 py-1.5 rounded-lg bg-red-700 hover:bg-red-600 text-xs font-black text-white disabled:opacity-50"
                       >
                         ❌ REJECT
                       </button>
@@ -288,7 +331,6 @@ export default function RmgAdminPanel({
         </div>
       )}
 
-      {/* SUB-TAB 2: WITHDRAWALS QUEUE */}
       {subTab === "withdrawals" && (
         <div className="rounded-2xl bg-royal-800/90 border border-royal-gold/60 p-4 space-y-3">
           <h3 className="text-sm font-black text-royal-gold">💸 UPI & Bank Withdrawal Requests (Reject Automatically Refunds Winnings ₹)</h3>
@@ -323,19 +365,21 @@ export default function RmgAdminPanel({
                       <div className="flex flex-wrap items-center gap-2">
                         <input
                           value={payoutUtrMap[w.reqId] || ""}
-                          onChange={(e) => setPayoutUtrMap({ ...payoutUtrMap, [w.reqId]: e.target.value })}
+                          onChange={(e) => setPayoutUtrMap((prev) => ({ ...prev, [w.reqId]: e.target.value }))}
                           placeholder="Enter Payout UTR"
                           className="bg-royal-800 border border-blue-700 rounded-lg px-2.5 py-1 text-xs text-white w-36"
                         />
                         <button
+                          disabled={busyKey === `WDR_${w.reqId}`}
                           onClick={() => handleWithdrawAction(w, "APPROVE")}
-                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-black text-white"
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-black text-white disabled:opacity-50"
                         >
                           ✅ MARK PAID
                         </button>
                         <button
+                          disabled={busyKey === `WDR_${w.reqId}`}
                           onClick={() => handleWithdrawAction(w, "REJECT")}
-                          className="px-3 py-1.5 rounded-lg bg-red-700 hover:bg-red-600 text-xs font-black text-white"
+                          className="px-3 py-1.5 rounded-lg bg-red-700 hover:bg-red-600 text-xs font-black text-white disabled:opacity-50"
                         >
                           ↩️ REJECT & REFUND
                         </button>
@@ -349,7 +393,6 @@ export default function RmgAdminPanel({
         </div>
       )}
 
-      {/* SUB-TAB 3: KYC VERIFICATION QUEUE */}
       {subTab === "kyc" && (
         <div className="rounded-2xl bg-royal-800/90 border border-royal-gold/60 p-4 space-y-3">
           <h3 className="text-sm font-black text-royal-gold">🪪 Player KYC Verification Submissions (PAN / Aadhaar / UPI / Bank)</h3>
@@ -374,14 +417,16 @@ export default function RmgAdminPanel({
                   </div>
                   <div className="flex gap-2">
                     <button
+                      disabled={busyKey === `KYC_${item.playerId}`}
                       onClick={() => handleKycAction(item, "VERIFY")}
-                      className="px-3 py-1.5 rounded-lg bg-emerald-600 text-xs font-black"
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 text-xs font-black disabled:opacity-50"
                     >
                       ✅ VERIFY KYC
                     </button>
                     <button
+                      disabled={busyKey === `KYC_${item.playerId}`}
                       onClick={() => handleKycAction(item, "REJECT")}
-                      className="px-3 py-1.5 rounded-lg bg-red-700 text-xs font-black"
+                      className="px-3 py-1.5 rounded-lg bg-red-700 text-xs font-black disabled:opacity-50"
                     >
                       ❌ REJECT
                     </button>
@@ -393,7 +438,6 @@ export default function RmgAdminPanel({
         </div>
       )}
 
-      {/* SUB-TAB 4: UPI, RAKE, LIMITS & HOUSE EDGE CONTROLS */}
       {subTab === "settings" && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div className="rounded-2xl bg-royal-800/90 border border-royal-gold/60 p-4 space-y-3">
@@ -405,15 +449,6 @@ export default function RmgAdminPanel({
                 checked={config.rmgEnabled !== false}
                 onChange={(e) => onPushConfig("RMG_MASTER_TOGGLE", `rmgEnabled=${e.target.checked}`, { rmgEnabled: e.target.checked })}
                 className="w-5 h-5 accent-emerald-400"
-              />
-            </label>
-            <label className="flex items-center justify-between bg-royal-900 px-3 py-2 rounded-xl cursor-pointer">
-              <span className="text-xs font-bold">⚡ Allow Instant Test Top-Up Button (Dev/Self-Test Mode)</span>
-              <input
-                type="checkbox"
-                checked={config.rmgAllowTestTopup !== false}
-                onChange={(e) => onPushConfig("RMG_TEST_TOPUP", `allowTestTopup=${e.target.checked}`, { rmgAllowTestTopup: e.target.checked })}
-                className="w-5 h-5 accent-yellow-400"
               />
             </label>
             <label className="flex items-center justify-between bg-royal-900 px-3 py-2 rounded-xl cursor-pointer">
@@ -450,22 +485,27 @@ export default function RmgAdminPanel({
                 </div>
               </div>
               <div>
-                <label className="text-[11px] text-blue-200 font-bold">Referral Bonus (₹ Bonus Cash)</label>
+                <label className="text-[11px] text-blue-200 font-bold">Referral Bonus (₹ Bonus Cash — 0 allowed)</label>
                 <input value={refBonus} onChange={(e) => setRefBonus(e.target.value)} className="w-full bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs" />
               </div>
             </div>
             <button
-              onClick={() =>
-                onPushConfig("SAVE_RMG_SETTINGS", `UPI=${upiId}, MinDep=${minDep}, MinWdr=${minWdr}`, {
+              onClick={() => {
+                const minD = Math.max(1, Number(minDep) || 50);
+                const maxD = Math.max(minD, Number(maxDep) || 50000);
+                const minW = Math.max(1, Number(minWdr) || 100);
+                const maxW = Math.max(minW, Number(maxWdr) || 25000);
+                const rb = refBonus.trim() === "" ? 0 : Math.max(0, Number(refBonus) || 0);
+                onPushConfig("SAVE_RMG_SETTINGS", `UPI=${upiId}, MinDep=${minD}, MinWdr=${minW}`, {
                   adminUpiId: upiId.trim() || "ludocrown@upi",
                   adminUpiName: upiName.trim() || "Ludo Crown Official",
-                  minDepositInr: Number(minDep) || 50,
-                  maxDepositInr: Number(maxDep) || 50000,
-                  minWithdrawInr: Number(minWdr) || 100,
-                  maxWithdrawInr: Number(maxWdr) || 25000,
-                  referralBonusInr: Number(refBonus) || 25
-                })
-              }
+                  minDepositInr: minD,
+                  maxDepositInr: maxD,
+                  minWithdrawInr: minW,
+                  maxWithdrawInr: maxW,
+                  referralBonusInr: rb
+                });
+              }}
               className="w-full py-2.5 rounded-xl bg-gradient-to-b from-emerald-500 to-emerald-700 font-black text-xs text-white border border-emerald-200"
             >
               💾 SAVE & PUSH UPI + RMG LIMITS TO ALL PHONES
@@ -519,7 +559,6 @@ export default function RmgAdminPanel({
               </div>
             </div>
 
-            {/* Direct User-Wise Diamonds / Real Money / Real Cash Editor */}
             <div className="rounded-2xl bg-royal-800/90 border border-royal-gold/60 p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-black text-royal-gold">💼 User-Wise Diamonds, Real Money & Cash Update</h3>
@@ -564,16 +603,15 @@ export default function RmgAdminPanel({
                 <input value={adjReason} onChange={(e) => setAdjReason(e.target.value)} placeholder="Reason / Note" className="bg-royal-900 border border-blue-700 rounded-xl px-3 py-2 text-xs" />
               </div>
               <div className="grid grid-cols-3 gap-2">
-                <button onClick={() => handleManualCashAdjust("CREDIT")} className="py-2 rounded-xl bg-emerald-600 font-black text-xs">+ CREDIT</button>
-                <button onClick={() => handleManualCashAdjust("DEBIT")} className="py-2 rounded-xl bg-red-700 font-black text-xs">- DEDUCT</button>
-                <button onClick={() => handleManualCashAdjust("SET")} className="py-2 rounded-xl bg-royal-gold text-slate-950 font-black text-xs">= SET EXACT</button>
+                <button disabled={busyKey === "MANUAL_ADJ"} onClick={() => handleManualCashAdjust("CREDIT")} className="py-2 rounded-xl bg-emerald-600 font-black text-xs disabled:opacity-50">+ CREDIT</button>
+                <button disabled={busyKey === "MANUAL_ADJ"} onClick={() => handleManualCashAdjust("DEBIT")} className="py-2 rounded-xl bg-red-700 font-black text-xs disabled:opacity-50">- DEDUCT</button>
+                <button disabled={busyKey === "MANUAL_ADJ"} onClick={() => handleManualCashAdjust("SET")} className="py-2 rounded-xl bg-royal-gold text-slate-950 font-black text-xs disabled:opacity-50">= SET EXACT</button>
               </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* SUB-TAB 5: LIVE CASH BETS & PASSBOOK */}
       {subTab === "ledger" && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div className="rounded-2xl bg-royal-800/90 border border-royal-gold/60 p-4 space-y-2">

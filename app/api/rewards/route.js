@@ -1,4 +1,12 @@
-import { getDb, jsonOk, jsonErr, CORS_HEADERS } from "../../../lib/mongodb";
+import {
+  getDb,
+  jsonOk,
+  jsonErr,
+  CORS_HEADERS,
+  asSafeString,
+  asFiniteNumber
+} from "../../../lib/mongodb";
+import { isAdminAuthorized, requireAdmin, verifyPlayerAccess } from "../../../lib/auth-token";
 
 export async function OPTIONS() {
   return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -6,9 +14,17 @@ export async function OPTIONS() {
 
 export async function GET(req) {
   try {
-    const { searchParams } = new URL(req.url);
-    const playerId = (searchParams.get("playerId") || "").trim();
     const db = await getDb();
+    const { searchParams } = new URL(req.url);
+    const playerId = asSafeString(searchParams.get("playerId"), 128);
+
+    if (playerId) {
+      const access = await verifyPlayerAccess(req, playerId, db);
+      if (!access.ok) return access.response;
+    } else {
+      const denied = await requireAdmin(req, db);
+      if (denied) return denied;
+    }
 
     const [cards, lifafas] = await Promise.all([
       playerId
@@ -33,23 +49,43 @@ export async function GET(req) {
 export async function POST(req) {
   try {
     const body = await req.json();
-    const action = (body.action || "").toUpperCase();
+    const action = asSafeString(body.action, 32).toUpperCase();
     const db = await getDb();
     const now = new Date();
+    const isAdmin = await isAdminAuthorized(req, db);
 
     if (action === "ISSUE_SCRATCH") {
-      const playerId = (body.playerId || "").trim();
-      const playerName = (body.playerName || playerId).trim();
-      const reason = (body.reason || "Victory Reward Scratch Card").trim();
+      const playerId = asSafeString(body.playerId, 128);
+      const playerName = asSafeString(body.playerName || playerId, 64);
+      const reason = asSafeString(body.reason || "Victory Reward Scratch Card", 140);
       if (!playerId) return jsonErr("playerId required", 400);
 
-      // Server-authoritative prize roll (weighted fair bonus rewards!)
+      if (!isAdmin) {
+        const access = await verifyPlayerAccess(req, playerId, db);
+        if (!access.ok) return access.response;
+        const pl = await db.collection("players").findOne({ playerId });
+        if (pl?.banned) return jsonErr("Account suspended by Super Admin", 403);
+        // Prevent welcome-card spam: max 1 welcome scratch card per player!
+        if (reason.toLowerCase().includes("welcome")) {
+          const alreadyWelcome = await db.collection("scratch_cards").findOne({
+            playerId,
+            reason: /welcome/i
+          });
+          if (alreadyWelcome) {
+            return jsonOk({ ok: true, card: alreadyWelcome, alreadyIssued: true });
+          }
+        }
+      }
+
+      // Server-authoritative prize roll (ONLY Super Admin can specify custom rewardType/amount!)
       const roll = Math.random();
       let rewardType = "CASH_BONUS";
       let amount = 10;
-      if (body.rewardType && Number(body.amount) > 0) {
-        rewardType = String(body.rewardType).toUpperCase();
-        amount = Number(body.amount);
+      const customAmt = asFiniteNumber(body.amount, 0);
+      if (isAdmin && body.rewardType && customAmt > 0) {
+        const rt = asSafeString(body.rewardType, 20).toUpperCase();
+        rewardType = ["CASH_BONUS", "COINS", "DIAMONDS"].includes(rt) ? rt : "CASH_BONUS";
+        amount = Math.min(100000, Math.round(customAmt));
       } else if (roll < 0.15) {
         rewardType = "CASH_BONUS";
         amount = [25, 50, 100][Math.floor(Math.random() * 3)];
@@ -69,7 +105,7 @@ export async function POST(req) {
         playerId,
         playerName,
         reason,
-        rewardType, // CASH_BONUS | COINS | DIAMONDS
+        rewardType,
         amount,
         scratched: false,
         createdAt: now,
@@ -80,9 +116,14 @@ export async function POST(req) {
     }
 
     if (action === "CLAIM_SCRATCH") {
-      const cardId = (body.cardId || "").trim();
-      const playerId = (body.playerId || "").trim();
+      const cardId = asSafeString(body.cardId, 64);
+      const playerId = asSafeString(body.playerId, 128);
       if (!cardId || !playerId) return jsonErr("cardId and playerId required", 400);
+
+      const access = await verifyPlayerAccess(req, playerId, db);
+      if (!access.ok) return access.response;
+      const pl = await db.collection("players").findOne({ playerId });
+      if (pl?.banned) return jsonErr("Account suspended by Super Admin", 403);
 
       const card = await db.collection("scratch_cards").findOneAndUpdate(
         { cardId, playerId, scratched: false },
@@ -91,14 +132,14 @@ export async function POST(req) {
       );
       if (!card) return jsonErr("Scratch card already claimed or not found", 404);
 
+      let grantId = "";
       if (card.rewardType === "CASH_BONUS") {
         await db.collection("players").updateOne(
           { playerId },
-          { $inc: { cashBonus: card.amount }, $set: { updatedAt: now } },
-          { upsert: true }
+          { $inc: { cashBonus: card.amount }, $set: { updatedAt: now } }
         );
         await db.collection("wallet_transactions").insertOne({
-          txnId: "SCRT" + Date.now(),
+          txnId: "SCRT" + Date.now() + "_" + Math.floor(10 + Math.random() * 89),
           playerId,
           playerName: card.playerName,
           type: "SCRATCH_REWARD",
@@ -112,6 +153,7 @@ export async function POST(req) {
       } else {
         const coinsD = card.rewardType === "COINS" ? card.amount : 0;
         const diaD = card.rewardType === "DIAMONDS" ? card.amount : 0;
+        grantId = "SCRG" + Date.now() + "_" + Math.floor(100 + Math.random() * 899);
         await db.collection("players").updateOne(
           { playerId },
           {
@@ -119,46 +161,62 @@ export async function POST(req) {
             $set: { updatedAt: now },
             $push: {
               pendingGrants: {
-                grantId: "SCRG" + Date.now(),
+                grantId,
+                mode: "DELTA",
                 coinsDelta: coinsD,
                 diamondsDelta: diaD,
                 note: `🎟️ Scratch Card Prize!`,
                 createdAt: now.toISOString()
               }
             }
-          },
-          { upsert: true }
+          }
         );
       }
-      return jsonOk({ ok: true, card });
+      return jsonOk({ ok: true, card, grantId });
     }
 
     if (action === "CREATE_LIFAFA") {
-      const creatorId = (body.creatorId || "ADMIN").trim();
-      const creatorName = (body.creatorName || "👑 Super Admin").trim();
-      const rewardType = (body.rewardType || "CASH_BONUS").toUpperCase(); // CASH_BONUS | COINS
-      const totalAmount = Math.max(10, Number(body.totalAmount) || 100);
-      const maxClaims = Math.max(1, Math.min(100, Number(body.maxClaims) || 5));
-      const note = (body.note || "🧧 Royal Lucky Lifafa Drop!").trim();
-      const code = (body.code || "LIF" + Math.floor(10000 + Math.random() * 89999)).trim().toUpperCase();
+      const creatorId = asSafeString(body.creatorId || "ADMIN", 128);
+      const creatorName = asSafeString(body.creatorName || "👑 Super Admin", 64);
+      const rt = asSafeString(body.rewardType || "CASH_BONUS", 20).toUpperCase();
+      const rewardType = rt === "COINS" ? "COINS" : "CASH_BONUS";
+      const maxClaims = Math.max(1, Math.min(100, Math.floor(asFiniteNumber(body.maxClaims, 5))));
+      const totalAmount = Math.max(10, Math.min(1000000, Math.floor(asFiniteNumber(body.totalAmount, 100))));
+      const note = asSafeString(body.note || "🧧 Royal Lucky Lifafa Drop!", 140);
+      const code = asSafeString(body.code || "LIF" + Math.floor(10000 + Math.random() * 89999), 24)
+        .replace(/[^A-Za-z0-9_-]/g, "")
+        .toUpperCase();
 
-      // If created by a normal player (not ADMIN), deduct from their Deposit/Coins first!
-      if (creatorId !== "ADMIN") {
-        const pl = await db.collection("players").findOne({ playerId: creatorId });
-        if (rewardType === "CASH_BONUS") {
-          if (Number(pl?.cashDeposit || 0) < totalAmount) {
-            return jsonErr(`Need ₹${totalAmount} Deposit balance to drop this Cash Lifafa!`, 400);
-          }
-          await db.collection("players").updateOne({ playerId: creatorId }, { $inc: { cashDeposit: -totalAmount }, $set: { updatedAt: now } });
-        } else {
-          if (Number(pl?.coins || 0) < totalAmount) {
-            return jsonErr(`Need ${totalAmount} Coins to drop this Coin Lifafa!`, 400);
-          }
-          await db.collection("players").updateOne({ playerId: creatorId }, { $inc: { coins: -totalAmount }, $set: { updatedAt: now } });
+      if (code.length < 3) return jsonErr("Lifafa code must be at least 3 characters", 400);
+      // Prevent 10x money multiplier: totalAmount MUST cover at least 1 unit per claim!
+      if (totalAmount < maxClaims) {
+        return jsonErr(`Total amount (${totalAmount}) must be at least equal to maxClaims (${maxClaims})!`, 400);
+      }
+      const perClaim = Math.floor(totalAmount / maxClaims);
+
+      if (creatorId === "ADMIN") {
+        const denied = await requireAdmin(req, db);
+        if (denied) return denied;
+      } else {
+        const access = await verifyPlayerAccess(req, creatorId, db);
+        if (!access.ok) return access.response;
+        // ATOMIC deduction for player-created Lifafas
+        const field = rewardType === "CASH_BONUS" ? "cashDeposit" : "coins";
+        const deducted = await db.collection("players").findOneAndUpdate(
+          { playerId: creatorId, banned: { $ne: true }, [field]: { $gte: totalAmount } },
+          { $inc: { [field]: -totalAmount }, $set: { updatedAt: now } },
+          { returnDocument: "after" }
+        );
+        if (!deducted) {
+          return jsonErr(
+            rewardType === "CASH_BONUS"
+              ? `Need ₹${totalAmount} Deposit balance to drop this Cash Lifafa!`
+              : `Need ${totalAmount} Coins to drop this Coin Lifafa!`,
+            400
+          );
         }
       }
 
-      const perClaim = Math.max(1, Math.floor(totalAmount / maxClaims));
       const lifafa = {
         code,
         creatorId,
@@ -172,41 +230,65 @@ export async function POST(req) {
         active: true,
         createdAt: now
       };
-      await db.collection("lifafas").insertOne(lifafa);
+      try {
+        await db.collection("lifafas").insertOne(lifafa);
+      } catch (insertErr) {
+        // Refund creator atomically if Lifafa code already existed!
+        if (creatorId !== "ADMIN") {
+          const field = rewardType === "CASH_BONUS" ? "cashDeposit" : "coins";
+          await db.collection("players").updateOne(
+            { playerId: creatorId },
+            { $inc: { [field]: totalAmount }, $set: { updatedAt: new Date() } }
+          );
+        }
+        return jsonErr(`Lifafa code "${code}" already exists. Choose another code.`, 409);
+      }
       return jsonOk({ ok: true, lifafa });
     }
 
     if (action === "CLAIM_LIFAFA") {
-      const code = (body.code || "").trim().toUpperCase();
-      const playerId = (body.playerId || "").trim();
-      const playerName = (body.playerName || playerId).trim();
+      const code = asSafeString(body.code, 24).toUpperCase();
+      const playerId = asSafeString(body.playerId, 128);
+      const playerName = asSafeString(body.playerName || playerId, 64);
       if (!code || !playerId) return jsonErr("Lifafa code and playerId required", 400);
 
-      const lf = await db.collection("lifafas").findOne({ code, active: true });
-      if (!lf) return jsonErr("Lifafa not found or expired!", 404);
-      if ((lf.claimedBy || []).includes(playerId)) return jsonErr("You already claimed this Lucky Lifafa!", 400);
-      if ((lf.claimedBy || []).length >= lf.maxClaims) {
-        await db.collection("lifafas").updateOne({ code }, { $set: { active: false } });
+      const access = await verifyPlayerAccess(req, playerId, db);
+      if (!access.ok) return access.response;
+      const pl = await db.collection("players").findOne({ playerId });
+      if (pl?.banned) return jsonErr("Account suspended by Super Admin", 403);
+
+      // ATOMIC single-claim & capacity guard (ZERO double-claim or over-claim!)
+      const lf = await db.collection("lifafas").findOneAndUpdate(
+        {
+          code,
+          active: true,
+          claimedBy: { $ne: playerId },
+          $expr: { $lt: [{ $size: { $ifNull: ["$claimedBy", []] } }, "$maxClaims"] }
+        },
+        {
+          $push: { claimedBy: playerId },
+          $set: { updatedAt: now }
+        },
+        { returnDocument: "after" }
+      );
+      if (!lf) {
+        const existing = await db.collection("lifafas").findOne({ code });
+        if (!existing) return jsonErr("Lifafa not found or expired!", 404);
+        if ((existing.claimedBy || []).includes(playerId)) return jsonErr("You already claimed this Lucky Lifafa!", 400);
         return jsonErr("All claims for this Lifafa have been taken!", 400);
       }
+      if ((lf.claimedBy || []).length >= lf.maxClaims) {
+        await db.collection("lifafas").updateOne({ code }, { $set: { active: false } });
+      }
 
-      const newCount = (lf.claimedBy || []).length + 1;
-      await db.collection("lifafas").updateOne(
-        { code },
-        {
-          $addToSet: { claimedBy: playerId },
-          $set: { active: newCount < lf.maxClaims, updatedAt: now }
-        }
-      );
-
+      let grantId = "";
       if (lf.rewardType === "CASH_BONUS") {
         await db.collection("players").updateOne(
           { playerId },
-          { $inc: { cashBonus: lf.perClaim }, $set: { updatedAt: now } },
-          { upsert: true }
+          { $inc: { cashBonus: lf.perClaim }, $set: { updatedAt: now } }
         );
         await db.collection("wallet_transactions").insertOne({
-          txnId: "LFC" + Date.now(),
+          txnId: "LFC" + Date.now() + "_" + Math.floor(10 + Math.random() * 89),
           playerId,
           playerName,
           type: "LIFAFA_CLAIM",
@@ -218,6 +300,7 @@ export async function POST(req) {
           createdAt: now
         });
       } else {
+        grantId = "LFG" + Date.now() + "_" + Math.floor(100 + Math.random() * 899);
         await db.collection("players").updateOne(
           { playerId },
           {
@@ -225,21 +308,22 @@ export async function POST(req) {
             $set: { updatedAt: now },
             $push: {
               pendingGrants: {
-                grantId: "LFG" + Date.now(),
+                grantId,
+                mode: "DELTA",
                 coinsDelta: lf.perClaim,
                 diamondsDelta: 0,
                 note: `🧧 Lifafa ${code} (+${lf.perClaim} Coins)`,
                 createdAt: now.toISOString()
               }
             }
-          },
-          { upsert: true }
+          }
         );
       }
       return jsonOk({
         ok: true,
         rewardType: lf.rewardType,
         amount: lf.perClaim,
+        grantId,
         message: `🧧 Claimed ${lf.rewardType === "CASH_BONUS" ? `₹${lf.perClaim} Bonus Cash` : `${lf.perClaim} Coins`} from ${lf.creatorName}!`
       });
     }
