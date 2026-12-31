@@ -69,17 +69,17 @@ export default async function JoinRoomPage({ params }) {
         {roomCode && (
           <>
             <a
-              href={deepLink}
+              href={androidIntent}
               className="block w-full py-3.5 rounded-full bg-gradient-to-b from-green-500 to-green-700 border-2 border-green-200 font-black text-white text-base shadow-lg"
             >
               🚀 OPEN IN LUDO CROWN APP
             </a>
 
             <a
-              href={androidIntent}
+              href={deepLink}
               className="block w-full py-2.5 rounded-full bg-blue-700 border border-[#F7C631] font-black text-white text-xs"
             >
-              📱 Direct Android Launch (Auto-APK Fallback)
+              🔗 Direct App Scheme (ludocrown://join/{roomCode})
             </a>
           </>
         )}
