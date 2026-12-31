@@ -62,7 +62,7 @@ export async function POST(req) {
       },
       { upsert: true }
     );
-    return jsonOk({ ok: true, promo, grantId });
+    return jsonOk({ ok: true, promo, coins: rCoins, diamonds: rDias, grantId });
   } catch (err) {
     return jsonErr(err.message || "Promo redemption failed");
   }
